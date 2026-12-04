@@ -50,7 +50,7 @@ Done when
 
 ---
 
-## Part 3: Keyword search + metadata filters
+## Part 3: Keyword search + metadata filters ✅
 
 **Goal:** the two other search inputs, each tested on its own.
 
@@ -60,7 +60,7 @@ Tasks
 - Filter callback support inside `hnsw::search`
 
 Done when
-- BM25 scores match a reference implementation (e.g. `rank_bm25` in Python) on a small corpus
+- BM25 scores match a reference implementation (checked against a formula-by-formula reference implementation in the tests) on a small corpus
 - Every filter operator has tests, including nested `$and` / `$or` / `$not`
 - Bad filters return clear errors
 

@@ -159,57 +159,90 @@ Filtering happens during the walk, not after, so the result count stays right. W
 
 ## 4. `textindex`: BM25 keyword search
 
+*Built in Part 3.* Files: `include/hve/textindex/`, `src/textindex/`.
+
+### Tokenizer
+
+`tokenize(text, opts)`: split → lowercase → drop stop words → drop by length → stem.
+
+- A word is a run of ASCII letters/digits **or any non-ASCII byte**, so UTF-8 words (`café`, `東京`) stay whole; they are not lowercased or stemmed.
+- ~130 English stop words; tokens longer than 64 bytes are dropped.
+- `porter_stem(word)`: the full Porter (1980) algorithm (steps 1a–5), written from the reference implementation and tested against the paper's vocabulary. Only plain `a-z` words are stemmed.
+
+### Inverted index
+
 ```cpp
-struct Posting { Id doc; std::uint16_t tf; };
+struct Posting { Id doc; uint32_t tf; };
 class InvertedIndex {
-    std::unordered_map<std::string, std::uint32_t> vocab_;
-    std::vector<std::vector<Posting>> postings_;   // by term id, sorted by doc
-    std::vector<std::uint32_t> doc_len_;
-    std::uint64_t total_len_ = 0;
-    std::uint32_t doc_count_ = 0;
-    float k1_ = 1.2f, b_ = 0.75f;
+    unordered_map<string, uint32_t> vocab_;     // term -> term id
+    vector<vector<Posting>> postings_;          // term id -> postings sorted by doc id
+    vector<uint32_t> df_;                       // live docs per term
+    vector<DocInfo> docs_;                      // per id: length, live flag, distinct term ids
+    uint64_t total_len_; size_t doc_count_;     // live docs only
 };
+```
+
+```
+score(D, Q) = Σ_t∈Q  idf(t) · tf·(k1+1) / (tf + k1·(1 − b + b·|D|/avgdl))      k1 = 1.2, b = 0.75
+idf(t)      = ln(1 + (N − df + 0.5) / (df + 0.5))                                  never negative
 ```
 
 | Function | What it does |
 |---|---|
-| `std::vector<std::string> tokenize(std::string_view)` | UTF-8 word split, lowercase, stop words, optional Porter stemmer. |
-| `void add_document(Id, std::string_view text)` | The collection joins the document's `text_fields` first. Counts term frequencies, appends postings. |
-| `void remove_document(Id)` | Marks deleted; postings cleaned on compaction. |
-| `float idf(term)` | `ln(1 + (N - df + 0.5) / (df + 0.5))`. |
-| `std::vector<Hit> search(query, k, filter)` | Term-at-a-time scoring into an accumulator, top-k heap. Later: WAND pruning. |
+| `add_document(id, text)` | Counts term frequencies, appends postings (insert in order if ids arrive out of order), updates df, length totals. |
+| `remove_document(id)` | Marks dead and **updates df, N and avgdl right away** (each doc remembers its distinct terms), so scores equal an index that never had the doc. Postings stay until `compact()`. |
+| `search(query, k, filter)` | Term-at-a-time into an accumulator, skip dead/filtered docs, partial sort; ties → smaller id. Repeated query terms count again. |
+| `score(query, id)`, `idf(term)` | For tests and debugging. |
+| `compact()` | Drops postings of removed docs; results unchanged. |
+| `save` / `load` | Binary: params, vocab, live postings, doc lengths; df and totals rebuilt on load. |
+
+Not internally synchronised: the collection wraps it in a `shared_mutex`. Later: WAND / block-max pruning for long posting lists.
 
 ---
 
 ## 5. `filter`: metadata filtering
 
-```cpp
-struct FilterExpr {
-    enum class Op { Eq, Ne, Gt, Gte, Lt, Lte, In, And, Or, Not };
-    Op op;
-    std::string field;
-    nlohmann::json value;
-    std::vector<FilterExpr> children;
-};
+*Built in Part 3.* Files: `include/hve/filter/`, `src/filter/`.
+
+### Filter language (Mongo style)
+
+```json
+{"lang": "en", "year": {"$gte": 2020, "$lt": 2025}, "$or": [{"tags": "rust"}, {"tags": "go"}]}
 ```
 
-JSON form (Mongo style): `{"lang": "en", "year": {"$gte": 2020}, "$or": [{"tag": "rust"}, {"tag": "go"}]}`
+- Field operators: `$eq $ne $gt $gte $lt $lte $in $nin $exists`. A plain value means `$eq`. Several operators on one field, or several keys, mean AND.
+- Logic: `$and`, `$or` (non-empty arrays), `$not` (object). `{}` matches everything.
+- Array fields mean "contains": `{"tags": "rust"}` matches `"tags": ["rust", "db"]`.
+- `$ne` / `$nin` also match documents without the field. Ranges take numbers only; numbers compare as doubles (`2020 == 2020.0`); strings, numbers and booleans never equal each other.
+- `parse_filter` throws `FilterError` (→ HTTP 400) naming the operator and field, e.g. `$gt needs a number (field "year")`. Nesting is limited to 32 levels.
+- Metadata must be a flat object of strings, numbers, booleans or arrays of those (`validate_metadata`).
 
-Storage:
+### `MetadataStore`
 
-- Keyword fields (string, bool): `unordered_map<pair<field, value>, roaring::Roaring>`.
-- Numeric fields: `std::map<double, roaring::Roaring>` per field, so ranges are a range scan + union.
-- Raw metadata per id, returned in results.
+| Index | Structure | Serves |
+|---|---|---|
+| keyword | `(field, type, value) → Roaring bitmap` | `$eq`/`$in` on strings and booleans |
+| numeric | `field → std::map<double, Roaring>` | `$eq`/`$in` on numbers, ranges (range scan + `fastunion`) |
+| exists | `field → Roaring` | `$exists` |
+| all | `Roaring` of live ids | `$ne`, `$nin`, `$not`, `{}` |
 
 | Function | What it does |
 |---|---|
-| `FilterExpr parse(const json&)` | Validates operators and types; throws `BadRequest`. |
-| `void index(Id, const json& meta)` / `void unindex(Id)` | Maintains the bitmaps. |
-| `roaring::Roaring evaluate(const FilterExpr&)` | And = intersect, Or = union, Not = all minus set. |
-| `double selectivity(const FilterExpr&)` | `matching / total`, for the planner. |
+| `set(id, meta)` | Validates first (nothing changes on error), removes the old entry, indexes every value (each array element). |
+| `remove(id)`, `get(id)` | |
+| `evaluate(expr) → Roaring` | AND = intersect (stops early when empty), OR = union, NOT / `$ne` / `$nin` = all minus. |
+| `selectivity(expr)` | matching / live, for the query planner. |
+| `as_filter(expr)` | Computes the bitmap once and returns a `bool(Id)` callback for `Hnsw::search` / `InvertedIndex::search`. |
+| `save` / `load` | JSON per id; indexes rebuilt on load. |
+| `matches(meta, expr)` | Direct evaluation of one document, the reference the index is tested against. |
+
+### Tests (Part 3)
+
+- Tokenizer and the Porter paper vocabulary (~80 words).
+- BM25 equals a formula-by-formula reference on a random corpus (scores and top-10), obvious-winner ranking, rare terms weigh more, long docs penalised, **remove == never added**, compaction, re-adding an id, out-of-order ids, filter, save/load.
+- Every filter operator and boundary, `$ne` with missing fields, nesting, ~15 bad filters with their messages, bad metadata leaves the store unchanged, replace/remove, selectivity, **indexed evaluation == direct evaluation** on 2000 random docs with updates and deletes, filtered HNSW recall ≥ 0.95, save/load.
 
 ---
-
 ## 6. `engine`: collections, hybrid search, query planner
 
 ```cpp
@@ -483,8 +516,8 @@ Against **FAISS `IndexHNSWFlat`** (same `M`, `ef`) and **pgvector** (HNSW) on SI
 |---|---|
 | Language / build | C++20, CMake ≥ 3.24, MSVC / GCC / Clang |
 | HTTP server | cpp-httplib |
-| JSON | nlohmann/json |
-| Bitmaps | CRoaring |
+| JSON | nlohmann/json 3.11 |
+| Bitmaps | CRoaring 4.2 |
 | Logging | spdlog |
 | Config | toml++ |
 | Checksums | CRC-32C (own, table-based) |
