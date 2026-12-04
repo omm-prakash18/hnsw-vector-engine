@@ -4,7 +4,19 @@ A vector search engine written from scratch in C++20. It has its own HNSW index,
 
 No Pinecone, no FAISS inside the engine. FAISS and pgvector are used only as baselines in the benchmarks.
 
-> Status: **architecture phase.** This repo holds the design. Code comes next, following the roadmap below.
+> Status: **Part 1 of 5 done.** Distance kernels (scalar + AVX2) and a concurrent HNSW index, tested on Linux and Windows, under AddressSanitizer and ThreadSanitizer. Recall@10 ≥ 0.95 at ef = 64 on uniform and clustered data.
+
+## Build and test
+
+Needs CMake ≥ 3.24 and a C++20 compiler (MSVC 2022+, GCC 12+, Clang 15+).
+
+```
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DHVE_BUILD_BENCH=ON
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Benchmarks: run `build/hve_bench` (`build/Release/hve_bench.exe` on Windows).
 
 ## Why
 
@@ -25,7 +37,7 @@ Vector databases are central to every RAG system, but most projects only call on
 - [docs/API.md](docs/API.md): HTTP endpoints with request and response examples
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): how recall and speed are measured against FAISS and pgvector
 
-## Planned layout
+## Layout
 
 ```
 hnsw-vector-engine/
@@ -48,7 +60,7 @@ hnsw-vector-engine/
 
 The work is split into 5 parts (details and "done when" checks in [docs/PLAN.md](docs/PLAN.md)):
 
-1. **Foundations + HNSW core**: `vecore`, `hnsw`
+1. **Foundations + HNSW core**: `vecore`, `hnsw` ✅
 2. **Durability**: `storage` (WAL, snapshots, recovery)
 3. **Keyword search + filters**: `textindex`, `filter`
 4. **Engine + HTTP API**: `engine`, `server`
