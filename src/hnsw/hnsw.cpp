@@ -4,7 +4,10 @@
 #include <cmath>
 #include <limits>
 #include <queue>
+#include <sstream>
 #include <stdexcept>
+
+#include "hve/util/bytes.hpp"
 
 namespace hve {
 
@@ -200,14 +203,33 @@ Id Hnsw::insert(std::span<const float> v) {
         throw std::invalid_argument("vector has " + std::to_string(v.size()) +
                                     " dims, index expects " + std::to_string(dim_));
     }
-    const std::uint32_t raw = count_.fetch_add(1, std::memory_order_acq_rel);
-    if (raw == std::numeric_limits<std::uint32_t>::max()) {
+    const Id id = reserve(1);
+    insert_reserved(id, v);
+    return id;
+}
+
+Id Hnsw::reserve(std::size_t n) {
+    if (n == 0) throw std::invalid_argument("reserve(0)");
+    constexpr std::uint64_t kLimit = std::numeric_limits<std::uint32_t>::max();
+    const std::uint64_t first = count_.fetch_add(n, std::memory_order_acq_rel);
+    if (first + n > kLimit) {
+        count_.fetch_sub(n, std::memory_order_acq_rel);
         throw std::length_error("index is full (2^32 - 1 vectors)");
     }
-    const Id id = raw;
-    if (id >= capacity_.load(std::memory_order_acquire)) grow_to_fit(id);
+    const Id last = static_cast<Id>(first + n - 1);
+    if (last >= capacity_.load(std::memory_order_acquire)) grow_to_fit(last);
+    return static_cast<Id>(first);
+}
+
+void Hnsw::insert_reserved(Id id, std::span<const float> v) {
+    if (v.size() != dim_) {
+        throw std::invalid_argument("vector has " + std::to_string(v.size()) +
+                                    " dims, index expects " + std::to_string(dim_));
+    }
+    if (id >= size()) throw std::out_of_range("id " + std::to_string(id) + " was not reserved");
 
     std::shared_lock grow(grow_mu_);
+    if (nodes_[id]) throw std::logic_error("id " + std::to_string(id) + " is already filled");
 
     // 1. Store the vector and create the node. Nobody can reach it until it is linked.
     float* dst = vectors_.data() + static_cast<std::size_t>(id) * dim_;
@@ -229,7 +251,7 @@ Id Hnsw::insert(std::span<const float> v) {
         ep = entry_.load(std::memory_order_acquire);
         if (ep < 0) {
             entry_.store(pack(id, level), std::memory_order_release);
-            return id;
+            return;
         }
     }
     const int top = unpack_level(ep);
@@ -261,7 +283,6 @@ Id Hnsw::insert(std::span<const float> v) {
         const std::int64_t now = entry_.load(std::memory_order_acquire);
         if (level > unpack_level(now)) entry_.store(pack(id, level), std::memory_order_release);
     }
-    return id;
 }
 
 std::vector<Hit> Hnsw::search(std::span<const float> query, std::size_t k, std::size_t ef,
@@ -399,6 +420,162 @@ std::string Hnsw::check_invariants() const {
     }
     if (n > 0 && max_level() < 0) return "no entry point";
     return {};
+}
+
+std::vector<float> Hnsw::get_vector(Id id) const {
+    std::shared_lock grow(grow_mu_);
+    if (id >= size() || !nodes_[id]) throw std::out_of_range("no vector with id " + std::to_string(id));
+    return std::vector<float>(vec(id), vec(id) + dim_);
+}
+
+// ---- snapshot format ---------------------------------------------------------------------
+//   magic "HVEHNSW1" | u32 version
+//   u64 dim | u8 metric | u64 m, m0, ef_construction, ef_search, seed | u8 keep_pruned
+//   u64 count | i64 entry | u64 rng_len, rng text
+//   f32 vectors[count * dim]
+//   per node: u8 level | u8 deleted | per layer 0..level: u32 n, u32 ids[n]
+// Integrity (checksums) is handled by the snapshot MANIFEST, not here.
+
+namespace {
+constexpr char kMagic[8] = {'H', 'V', 'E', 'H', 'N', 'S', 'W', '1'};
+constexpr std::uint32_t kVersion = 1;
+}  // namespace
+
+void Hnsw::save(std::ostream& out) const {
+    using bytes::write_pod;
+    std::shared_lock grow(grow_mu_);
+    const std::uint64_t n = size();
+    for (std::uint64_t i = 0; i < n; ++i) {
+        if (!nodes_[i]) throw std::logic_error("cannot save: id " + std::to_string(i) + " is reserved but empty");
+    }
+
+    out.write(kMagic, sizeof(kMagic));
+    write_pod(out, kVersion);
+    write_pod(out, static_cast<std::uint64_t>(dim_));
+    write_pod(out, static_cast<std::uint8_t>(metric_));
+    write_pod(out, static_cast<std::uint64_t>(p_.m));
+    write_pod(out, static_cast<std::uint64_t>(p_.m0));
+    write_pod(out, static_cast<std::uint64_t>(p_.ef_construction));
+    write_pod(out, static_cast<std::uint64_t>(p_.ef_search));
+    write_pod(out, p_.seed);
+    write_pod(out, static_cast<std::uint8_t>(p_.keep_pruned));
+    write_pod(out, n);
+    write_pod(out, entry_.load(std::memory_order_acquire));
+
+    std::string rng_state;
+    {
+        std::lock_guard g(rng_mu_);
+        std::ostringstream ss;
+        ss << rng_;
+        rng_state = ss.str();
+    }
+    write_pod(out, static_cast<std::uint64_t>(rng_state.size()));
+    out.write(rng_state.data(), static_cast<std::streamsize>(rng_state.size()));
+
+    out.write(reinterpret_cast<const char*>(vectors_.data()),
+              static_cast<std::streamsize>(n * dim_ * sizeof(float)));
+
+    for (std::uint64_t i = 0; i < n; ++i) {
+        const Node& node = *nodes_[i];
+        write_pod(out, static_cast<std::uint8_t>(node.level));
+        write_pod(out, static_cast<std::uint8_t>(node.deleted.load(std::memory_order_relaxed)));
+        for (int l = 0; l <= node.level; ++l) {
+            std::shared_lock g(node.links[l].mu);
+            const auto& ids = node.links[l].ids;
+            write_pod(out, static_cast<std::uint32_t>(ids.size()));
+            out.write(reinterpret_cast<const char*>(ids.data()),
+                      static_cast<std::streamsize>(ids.size() * sizeof(Id)));
+        }
+    }
+    if (!out) throw std::runtime_error("failed to write hnsw snapshot");
+}
+
+std::unique_ptr<Hnsw> Hnsw::load(std::istream& in) {
+    using bytes::read_pod;
+    auto corrupt = [](const std::string& why) {
+        return std::runtime_error("corrupt hnsw snapshot: " + why);
+    };
+
+    char magic[sizeof(kMagic)];
+    in.read(magic, sizeof(magic));
+    if (!in || std::memcmp(magic, kMagic, sizeof(kMagic)) != 0) throw corrupt("bad magic");
+    if (read_pod<std::uint32_t>(in) != kVersion) throw corrupt("unsupported version");
+
+    const auto dim = read_pod<std::uint64_t>(in);
+    const auto metric_raw = read_pod<std::uint8_t>(in);
+    HnswParams p;
+    p.m = read_pod<std::uint64_t>(in);
+    p.m0 = read_pod<std::uint64_t>(in);
+    p.ef_construction = read_pod<std::uint64_t>(in);
+    p.ef_search = read_pod<std::uint64_t>(in);
+    p.seed = read_pod<std::uint64_t>(in);
+    p.keep_pruned = read_pod<std::uint8_t>(in) != 0;
+    const auto n = read_pod<std::uint64_t>(in);
+    const auto entry = read_pod<std::int64_t>(in);
+
+    if (dim == 0 || dim > (1u << 16)) throw corrupt("bad dim");
+    if (metric_raw > static_cast<std::uint8_t>(Metric::Dot)) throw corrupt("bad metric");
+    if (p.m < 2 || p.m > 1024 || p.m0 < p.m || p.m0 > 4096) throw corrupt("bad m");
+    if (n > std::numeric_limits<std::uint32_t>::max()) throw corrupt("bad count");
+
+    auto h = std::make_unique<Hnsw>(static_cast<std::size_t>(dim), static_cast<Metric>(metric_raw), p,
+                                    static_cast<std::size_t>(std::max<std::uint64_t>(n, 16)));
+
+    const auto rng_len = read_pod<std::uint64_t>(in);
+    if (rng_len > (1u << 20)) throw corrupt("bad rng state");
+    std::string rng_state(static_cast<std::size_t>(rng_len), '\0');
+    in.read(rng_state.data(), static_cast<std::streamsize>(rng_len));
+    {
+        std::istringstream ss(rng_state);
+        ss >> h->rng_;
+        if (!ss) throw corrupt("bad rng state");
+    }
+
+    in.read(reinterpret_cast<char*>(h->vectors_.data()),
+            static_cast<std::streamsize>(n * dim * sizeof(float)));
+    if (!in) throw corrupt("vectors truncated");
+
+    std::size_t deleted = 0;
+    for (std::uint64_t i = 0; i < n; ++i) {
+        auto node = std::make_unique<Node>();
+        node->level = read_pod<std::uint8_t>(in);
+        if (node->level > kMaxLevel) throw corrupt("bad level");
+        const bool del = read_pod<std::uint8_t>(in) != 0;
+        node->deleted.store(del, std::memory_order_relaxed);
+        deleted += del;
+        node->links = std::make_unique<LayerLinks[]>(static_cast<std::size_t>(node->level) + 1);
+        for (int l = 0; l <= node->level; ++l) {
+            const auto cnt = read_pod<std::uint32_t>(in);
+            if (cnt > h->max_links(l)) throw corrupt("too many links");
+            auto& ids = node->links[l].ids;
+            ids.resize(cnt);
+            in.read(reinterpret_cast<char*>(ids.data()), static_cast<std::streamsize>(cnt * sizeof(Id)));
+            if (!in) throw corrupt("links truncated");
+            for (Id t : ids) {
+                if (t >= n) throw corrupt("link to bad id");
+            }
+        }
+        h->nodes_[i] = std::move(node);
+    }
+    for (std::uint64_t i = 0; i < n; ++i) {
+        for (int l = 1; l <= h->nodes_[i]->level; ++l) {
+            for (Id t : h->nodes_[i]->links[l].ids) {
+                if (h->nodes_[t]->level < l) throw corrupt("link to a shorter node");
+            }
+        }
+    }
+
+    if (n == 0) {
+        if (entry != -1) throw corrupt("entry point in empty index");
+    } else {
+        if (entry < 0 || unpack_id(entry) >= n) throw corrupt("bad entry point");
+        if (h->nodes_[unpack_id(entry)]->level != unpack_level(entry)) throw corrupt("bad entry level");
+    }
+
+    h->count_.store(n, std::memory_order_release);
+    h->deleted_.store(deleted, std::memory_order_relaxed);
+    h->entry_.store(entry, std::memory_order_release);
+    return h;
 }
 
 }  // namespace hve

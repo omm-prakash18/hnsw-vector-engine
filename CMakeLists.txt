@@ -50,6 +50,19 @@ add_library(hve_hnsw src/hnsw/hnsw.cpp)
 target_include_directories(hve_hnsw PUBLIC include)
 target_link_libraries(hve_hnsw PUBLIC hve_vecore Threads::Threads)
 
+# ---- storage --------------------------------------------------------------
+add_library(hve_storage
+  src/storage/crc32c.cpp
+  src/storage/file.cpp
+  src/storage/wal.cpp
+  src/storage/snapshot.cpp
+  src/storage/durable_hnsw.cpp)
+target_include_directories(hve_storage PUBLIC include)
+target_link_libraries(hve_storage PUBLIC hve_hnsw)
+if(MSVC)
+  target_compile_definitions(hve_storage PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+
 # ---- tests ----------------------------------------------------------------
 if(HVE_BUILD_TESTS OR HVE_BUILD_BENCH)
   include(FetchContent)
@@ -66,8 +79,11 @@ if(HVE_BUILD_TESTS)
   enable_testing()
   add_executable(hve_tests
     tests/test_distance.cpp
-    tests/test_hnsw.cpp)
-  target_link_libraries(hve_tests PRIVATE hve_hnsw GTest::gtest_main)
+    tests/test_hnsw.cpp
+    tests/test_wal.cpp
+    tests/test_snapshot.cpp
+    tests/test_durable.cpp)
+  target_link_libraries(hve_tests PRIVATE hve_storage GTest::gtest_main)
   include(GoogleTest)
   gtest_discover_tests(hve_tests DISCOVERY_TIMEOUT 60)
 endif()

@@ -51,6 +51,24 @@ public:
     // Throws std::invalid_argument if the length is not dim().
     Id insert(std::span<const float> vec);
 
+    // Two-step insert used by the durable layer, so ids can be fixed (and written to the WAL)
+    // before the vectors go into the graph:
+    //   Id first = reserve(n);                 // ids first .. first+n-1 now belong to the caller
+    //   insert_reserved(first + i, vec_i);     // each reserved id exactly once, from any thread
+    // A reserved id is invisible to search until insert_reserved() finishes.
+    Id reserve(std::size_t n);
+    void insert_reserved(Id id, std::span<const float> vec);
+
+    // Copy of a stored vector (normalised if the metric is cosine).
+    std::vector<float> get_vector(Id id) const;
+
+    // Binary snapshot of the whole index, including the RNG state, so an index that is saved,
+    // loaded and then given the same inserts ends up with the same graph.
+    // Must not overlap with insert(); every reserved id must be filled.
+    void save(std::ostream& out) const;
+    // Throws std::runtime_error if the data is truncated or inconsistent.
+    static std::unique_ptr<Hnsw> load(std::istream& in);
+
     // Approximate k nearest neighbours, closest first.
     // ef = 0 uses params().ef_search. Deleted ids and ids rejected by `filter` are never returned.
     std::vector<Hit> search(std::span<const float> query, std::size_t k, std::size_t ef = 0,
@@ -64,7 +82,8 @@ public:
     bool mark_deleted(Id id);
     bool is_deleted(Id id) const;
 
-    std::size_t size() const { return count_.load(std::memory_order_acquire); }
+    // Number of ids handed out (reserved ones included).
+    std::size_t size() const { return static_cast<std::size_t>(count_.load(std::memory_order_acquire)); }
     std::size_t deleted_count() const { return deleted_.load(std::memory_order_relaxed); }
     std::size_t dim() const { return dim_; }
     Metric metric() const { return metric_; }
@@ -128,13 +147,13 @@ private:
     std::vector<float> vectors_;
     std::vector<std::unique_ptr<Node>> nodes_;
     std::atomic<std::size_t> capacity_{0};
-    std::atomic<std::uint32_t> count_{0};
+    std::atomic<std::uint64_t> count_{0};
     std::atomic<std::size_t> deleted_{0};
 
     std::mutex entry_mu_;
     std::atomic<std::int64_t> entry_{-1};  // pack(id, level), -1 when empty
 
-    std::mutex rng_mu_;
+    mutable std::mutex rng_mu_;
     std::mt19937_64 rng_;
 };
 
