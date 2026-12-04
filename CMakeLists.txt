@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(hnsw_vector_engine VERSION 0.1.0 LANGUAGES CXX)
+project(hnsw_vector_engine VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -26,6 +26,19 @@ if(HVE_SANITIZE AND NOT MSVC)
 endif()
 
 find_package(Threads REQUIRED)
+include(FetchContent)
+
+# ---- third-party (pinned) -------------------------------------------------
+FetchContent_Declare(nlohmann_json
+  URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+FetchContent_Declare(roaring
+  URL https://github.com/RoaringBitmap/CRoaring/archive/refs/tags/v4.2.1.tar.gz
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+set(ENABLE_ROARING_TESTS OFF CACHE BOOL "" FORCE)
+set(ROARING_BUILD_STATIC ON CACHE BOOL "" FORCE)
+set(ROARING_USE_CPM OFF CACHE BOOL "" FORCE)       # no extra downloads
+FetchContent_MakeAvailable(nlohmann_json roaring)
 
 # ---- vecore ---------------------------------------------------------------
 add_library(hve_vecore
@@ -63,11 +76,22 @@ if(MSVC)
   target_compile_definitions(hve_storage PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 
-# ---- tests ----------------------------------------------------------------
-if(HVE_BUILD_TESTS OR HVE_BUILD_BENCH)
-  include(FetchContent)
-endif()
+# ---- textindex ------------------------------------------------------------
+add_library(hve_textindex
+  src/textindex/tokenizer.cpp
+  src/textindex/porter.cpp
+  src/textindex/inverted_index.cpp)
+target_include_directories(hve_textindex PUBLIC include)
+target_link_libraries(hve_textindex PUBLIC hve_vecore)
 
+# ---- filter ---------------------------------------------------------------
+add_library(hve_filter
+  src/filter/filter.cpp
+  src/filter/metadata_store.cpp)
+target_include_directories(hve_filter PUBLIC include)
+target_link_libraries(hve_filter PUBLIC hve_vecore nlohmann_json::nlohmann_json roaring roaring-headers-cpp)
+
+# ---- tests ----------------------------------------------------------------
 if(HVE_BUILD_TESTS)
   FetchContent_Declare(googletest
     URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.tar.gz
@@ -82,8 +106,11 @@ if(HVE_BUILD_TESTS)
     tests/test_hnsw.cpp
     tests/test_wal.cpp
     tests/test_snapshot.cpp
-    tests/test_durable.cpp)
-  target_link_libraries(hve_tests PRIVATE hve_storage GTest::gtest_main)
+    tests/test_durable.cpp
+    tests/test_tokenizer.cpp
+    tests/test_bm25.cpp
+    tests/test_filter.cpp)
+  target_link_libraries(hve_tests PRIVATE hve_storage hve_textindex hve_filter GTest::gtest_main)
   include(GoogleTest)
   gtest_discover_tests(hve_tests DISCOVERY_TIMEOUT 60)
 endif()
