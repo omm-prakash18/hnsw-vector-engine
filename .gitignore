@@ -4,3 +4,6 @@
 bench/results/*.csv
 .env
 
+/build
+/build-*
+

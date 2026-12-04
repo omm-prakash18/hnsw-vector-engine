@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the full design of `hnsw-vector-engine`: the components, how a request moves through them, the main functions of each module, the HTTP middleware stack, the on-disk format and the concurrency model.
+This document describes the full design of `hnsw-vector-engine` (C++20): the components, how a request moves through them, the main classes and functions of each module, the HTTP middleware chain, the on-disk format and the concurrency model.
 
 ---
 
@@ -8,10 +8,10 @@ This document describes the full design of `hnsw-vector-engine`: the components,
 
 ```
                     ┌──────────────────────────────────────────────┐
-  HTTP client ───▶  │ server (axum)                                │
-                    │  middleware: request-id → tracing → metrics  │
+  HTTP client ───▶  │ server (cpp-httplib + own middleware chain)  │
+                    │  request-id → logging → metrics → recover    │
                     │  → timeout → body-limit → auth → rate-limit  │
-                    │  → handlers                                  │
+                    │  → concurrency-limit → router → handlers     │
                     └───────────────────────┬──────────────────────┘
                                             │
                     ┌───────────────────────▼──────────────────────┐
@@ -28,406 +28,369 @@ This document describes the full design of `hnsw-vector-engine`: the components,
               └─────┬─────┘ └───────────┘ └─────────┘ └──────────┘
                     │
               ┌─────▼─────┐
-              │ vecore    │  distance functions (scalar + SIMD)
+              │ vecore    │  distance functions (scalar + AVX2)
               └───────────┘
 ```
 
-**Rules for the design**
+Each box is a static library in CMake (`hve_vecore`, `hve_hnsw`, …). Only `server` knows about HTTP.
 
-- Each crate does one job and has no HTTP code. Only `server` knows about HTTP.
+**Design rules**
+
 - Every write goes to the WAL first, then into memory. The client gets an answer only after that.
-- Reads never wait for disk. The whole index lives in memory; disk is used for durability.
-- Internal ids are dense `u32` values (`InternalId`) so arrays can be used instead of hash maps on hot paths. User ids (strings) are mapped to internal ids in one place.
+- Reads never wait for disk. The index lives in memory; disk is for durability.
+- Internal ids are dense `uint32_t` (`hve::Id`), so hot paths use arrays instead of hash maps. User ids (strings) are mapped to internal ids in one place.
+- Errors inside libraries are exceptions derived from `hve::Error`; the server turns them into HTTP status codes.
 
 ---
 
-## 2. Crate `vecore`: vectors and distance
+## 2. `vecore`: vectors and distance
 
-### Types
-
-```rust
-pub type InternalId = u32;
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub enum Metric { L2, Cosine, Dot }
-
-/// All vectors of a collection, stored in fixed-size chunks (e.g. 64k rows each).
-/// Row i lives in chunks[i / CHUNK][(i % CHUNK) * dim ..].
-/// Chunks are never moved or freed while the store is alive, so a reader holding
-/// a `&[f32]` stays valid even while writers append new rows.
-pub struct VectorStore {
-    dim: usize,
-    chunks: boxcar::Vec<Box<[f32]>>, // append-only, lock-free reads
-    len: AtomicU32,                  // rows that are fully written (Release on write, Acquire on read)
+```cpp
+namespace hve {
+using Id = std::uint32_t;
+enum class Metric { L2, Cosine, Dot };
+using DistanceFn = float (*)(const float* a, const float* b, std::size_t dim);
 }
 ```
-
-A plain `Vec<f32>` would not work here: when it grows it moves its buffer, which would break readers that are searching at the same time.
-
-### Functions
 
 | Function | Purpose |
 |---|---|
-| `fn l2_sq(a: &[f32], b: &[f32]) -> f32` | Squared Euclidean distance. No square root, since ordering stays the same. |
-| `fn dot(a: &[f32], b: &[f32]) -> f32` | Inner product. |
-| `fn cosine_dist(a, b) -> f32` | `1 - dot(a, b)`, valid because vectors are normalised when stored. |
-| `fn normalize(v: &mut [f32])` | Scales to unit length; used for `Cosine` on insert and on query. |
-| `fn distance_fn(m: Metric) -> fn(&[f32], &[f32]) -> f32` | Picks the function once per collection, so the hot loop has no `match`. |
-| `fn simd::l2_sq_avx2(a, b) -> f32` | AVX2 version using 8 lanes and FMA. Chosen at runtime with `is_x86_feature_detected!`. |
-| `fn simd::l2_sq_neon(a, b) -> f32` | ARM version. |
-| `VectorStore::push(&self, v: &[f32]) -> InternalId` | Appends a row and returns its id. Takes `&self` so inserts can run while searches read. |
-| `VectorStore::get(&self, id) -> &[f32]` | Zero-copy slice of one row. |
+| `float l2_sq(const float*, const float*, size_t)` | Squared Euclidean distance (no square root; ordering is the same). |
+| `float dot(const float*, const float*, size_t)` | Inner product. |
+| `float dot_distance(a, b, dim)` | `-dot(a, b)`, so smaller is better for every metric. |
+| `float cosine_distance(a, b, dim)` | `1 - dot(a, b)`; valid because cosine vectors are normalised when stored and when queried. |
+| `void normalize(float* v, size_t dim)` | Scales to unit length. |
+| `DistanceFn distance_fn(Metric)` | Picks the function once per index (best SIMD level available), so the hot loop has no branch. |
+| `detail::l2_sq_avx2`, `detail::dot_avx2` | AVX2 + FMA, 8 floats per step with two accumulators. Built in a separate file compiled with `/arch:AVX2` (MSVC) or `-mavx2 -mfma` (GCC/Clang). |
+| `bool cpu_has_avx2_fma()` | Runtime check with `cpuid` + `xgetbv` (checks the OS saves AVX registers). |
+| `SimdLevel active_simd()` | Reports what was chosen (shown in stats and logs). |
 
-Tests: SIMD and scalar results must match within `1e-5` on random inputs (property tests with `proptest`).
+Tests: AVX2 and scalar results agree within a relative `1e-4` on random inputs of many lengths, including odd tails (randomised tests in GoogleTest).
 
 ---
 
-## 3. Crate `hnsw`: the graph index
+## 3. `hnsw`: the graph index
 
 ### Background
 
-HNSW (Hierarchical Navigable Small World) is a layered graph. Layer 0 holds every node. Each higher layer holds a random, shrinking subset. A search starts at the top layer, moves greedily toward the query, then drops one layer and repeats. On layer 0 it does a wider beam search of width `ef`.
+HNSW (Hierarchical Navigable Small World) is a layered graph. Layer 0 holds every node; each higher layer holds a random, shrinking subset. A search starts at the top layer, moves greedily toward the query, drops a layer and repeats. On layer 0 it does a beam search of width `ef`.
 
 ### Parameters
 
-```rust
-pub struct HnswParams {
-    pub m: usize,               // max links per node on layers > 0  (default 16)
-    pub m0: usize,              // max links on layer 0               (default 2*m)
-    pub ef_construction: usize, // beam width while inserting          (default 200)
-    pub ef_search: usize,       // default beam width while searching  (default 64)
-    pub ml: f64,                // level factor = 1 / ln(m)
-    pub seed: u64,              // makes level choice reproducible
-}
+```cpp
+struct HnswParams {
+    std::size_t m = 16;                // max links per node on layers > 0
+    std::size_t m0 = 32;               // max links on layer 0
+    std::size_t ef_construction = 200; // beam width while inserting
+    std::size_t ef_search = 64;        // default beam width while searching
+    std::uint64_t seed = 42;           // reproducible level choice
+    bool keep_pruned = false;          // fill empty link slots with pruned candidates
+    // level factor ml = 1 / ln(m) is derived
+};
 ```
 
 ### Data structures
 
-```rust
-pub struct Hnsw {
-    params: HnswParams,
-    metric: Metric,
-    dist: fn(&[f32], &[f32]) -> f32,
-    vectors: VectorStore,
-    /// One record per node, in an append-only chunked list (same idea as VectorStore),
-    /// so `insert(&self)` can add nodes while other threads search.
-    nodes: boxcar::Vec<Node>,
-    entry_point: RwLock<Option<(InternalId, u8)>>,
-    deleted: RwLock<RoaringBitmap>,  // tombstones
-    rng: Mutex<StdRng>,
-}
+```cpp
+class Hnsw {
+    struct LayerLinks {
+        mutable std::shared_mutex mu;
+        std::vector<Id> ids;
+    };
+    struct Node {
+        std::uint8_t level;                       // top layer of this node
+        std::atomic<bool> deleted{false};         // tombstone
+        std::unique_ptr<LayerLinks[]> links;      // links[0..level]
+    };
 
-pub struct Node {
-    level: u8,                                        // top layer of this node
-    /// links[l] = neighbours on layer l, for l in 0..=level.
-    /// Layer 0 holds up to m0 ids, higher layers up to m.
-    links: Box<[RwLock<SmallVec<[InternalId; 32]>>]>,
-}
+    std::size_t dim_;
+    Metric metric_;
+    DistanceFn dist_;
+    HnswParams p_;
+    double ml_;
+
+    mutable std::shared_mutex grow_mu_;           // shared: insert/search, exclusive: grow
+    std::vector<float> vectors_;                  // row i = vectors_[i*dim .. (i+1)*dim]
+    std::vector<std::unique_ptr<Node>> nodes_;
+    std::atomic<std::uint32_t> count_{0};
+
+    std::mutex entry_mu_;
+    std::atomic<std::int64_t> entry_{-1};         // packs (id, level); -1 = empty
+    std::mutex rng_mu_;
+    std::mt19937_64 rng_;
+};
 ```
 
-Keeping all layers of a node in one place means a node with level 0 (about 94% of nodes when m = 16) costs only one list, and no hash map lookup is needed on upper layers.
+Storage grows by doubling. Growth takes `grow_mu_` exclusively, so no reader ever sees a moved buffer; normal inserts and searches only take it shared.
 
 ### Functions
 
 | Function | What it does |
 |---|---|
-| `Hnsw::new(dim, metric, params) -> Self` | Creates an empty index. |
-| `fn random_level(&self) -> u8` | `floor(-ln(U(0,1)) * ml)`. Gives about 1/m of nodes on each higher layer. |
-| `fn insert(&self, id: InternalId, v: &[f32]) -> Result<()>` | 1. pick level `L`. 2. from the entry point, greedy search down to layer `L+1`. 3. for each layer `L..=0`: `search_layer` with `ef_construction`, `select_neighbors_heuristic`, link both ways, `shrink_connections` on neighbours that are over the limit. 4. if `L` is above the current top, this node becomes the new entry point. |
-| `fn search(&self, q: &[f32], k, ef, filter: Option<&dyn Fn(InternalId)->bool>) -> Vec<(InternalId, f32)>` | Greedy descent through the upper layers with `ef = 1`, then `search_layer` on layer 0 with `max(ef, k)`. Removes tombstones and filtered-out nodes from the **results**, but still walks through them so the graph stays connected. |
-| `fn search_layer(&self, q, entry: &[InternalId], ef, layer, filter) -> BinaryHeap<Candidate>` | Core beam search. Keeps a min-heap of candidates and a max-heap of the best `ef` results, plus a visited set. Stops when the closest candidate is farther than the worst result. |
-| `fn select_neighbors_heuristic(&self, q, candidates, m, layer) -> Vec<InternalId>` | Algorithm 4 from the HNSW paper. Keeps a candidate only if it is closer to `q` than to every neighbour already kept. This spreads links in different directions and improves recall on clustered data. Optional `keep_pruned` fills empty slots. |
-| `fn shrink_connections(&self, node, layer)` | When a neighbour list goes over `m` (or `m0`), runs the heuristic again on that list. |
-| `fn mark_deleted(&self, id)` | Adds the id to the tombstone bitmap. Search skips it in results. |
-| `fn compact(&self) -> Hnsw` | Rebuilds the graph without tombstones once more than 20% of nodes are deleted. Runs in a background task. |
-| `fn len(&self)`, `fn memory_bytes(&self)` | Stats. |
-| `fn to_snapshot(&self, w: impl Write)` / `fn from_snapshot(r: impl Read)` | Writes and reads the graph (see section 7). |
+| `Hnsw(dim, metric, params, initial_capacity)` | Creates an empty index. |
+| `int random_level()` | `floor(-ln(U(0,1)) * ml)`, capped at 16. About 1/m of the nodes reach each higher layer. |
+| `Id insert(std::span<const float> v)` | 1. check dimension, normalise for cosine. 2. take an id, grow if needed, copy the vector, create the node. 3. greedy search (ef = 1) from the entry point down to layer `L+1`. 4. for each layer `min(L, top)..0`: `search_layer` with `ef_construction`, `select_neighbors` keeps `m`, set own links, `add_link` on each neighbour. 5. if `L` is above the top, become the entry point. |
+| `std::vector<Hit> search(query, k, ef = 0, const Filter* filter = nullptr)` | Greedy descent through upper layers, then `search_layer` on layer 0 with `max(ef, k)`. Tombstoned and filtered-out nodes are **walked through** (keeps the graph connected) but never **returned**. |
+| `search_layer(q, entries, ef, layer, accept)` | Core beam search: min-heap of candidates, max-heap of the best `ef` accepted results, generation-stamped visited set. Stops when the next candidate is farther than the worst result and results are full. |
+| `select_neighbors(candidates, m)` | Heuristic from the HNSW paper (Alg. 4): keep a candidate only if it is closer to the new node than to every neighbour already kept. Spreads links in different directions; much better recall on clustered data. |
+| `add_link(node, new_id, layer)` | Adds a back-link. If the list is full (`m` or `m0`), re-runs `select_neighbors` over the old list plus the new id. Locks only that one list. |
+| `bool mark_deleted(Id)` | Sets the tombstone. |
+| `std::vector<Hit> brute_force(query, k, filter)` | Exact search, used for recall tests and by the query planner for tiny filtered sets. |
+| `size()`, `deleted_count()`, `memory_bytes()`, `check_invariants()` | Stats and debug checks. |
+| `save(std::ostream&)`, `static load(std::istream&)` | Snapshot read/write (Part 2). |
+| `compact()` | Rebuild without tombstones when > 20% deleted (Part 4, background thread). |
 
 ### Visited set
 
-A `Vec<u32>` of generation stamps, reused per thread (`thread_local!`). Marking a node visited means `stamp[id] = gen`. Starting a new query means `gen += 1`. This avoids clearing a large array or a hash set on every query. Two details: the array is resized when the index has grown past it, and when `gen` wraps around to 0 the array is zeroed once so old stamps cannot look current.
+`thread_local` vector of `uint32_t` stamps. Marking = `stamp[id] = gen`; a new search = `++gen`. When the index outgrows the array it is resized; when `gen` wraps to 0 the array is zeroed once. No clearing per query.
 
 ### Filtered search
 
-Filtering during the walk (not after it) keeps the result count correct. When the filter is very selective, the graph walk would wander for a long time, so the **query planner** (section 6) switches to brute force over the matching ids instead.
+Filtering happens during the walk, not after, so the result count stays right. When a filter is very selective the walk wanders for long, so the query planner (section 6) switches to brute force over the matching ids instead.
 
 ### Correctness tests
 
-- Recall@10 at least 0.95 against brute force on 10k random vectors with `ef = 64`.
-- Neighbour lists never exceed `m` / `m0`.
-- No node points to itself; links are valid ids.
-- Inserting concurrently from 8 threads keeps recall the same as inserting from one.
+- Recall@10 ≥ 0.95 against brute force on 10k random vectors with `ef = 64`.
+- Link lists never exceed `m` / `m0`; no self links; every id is valid.
+- 8 threads inserting at once keep recall the same as one thread.
+- Deleted and filtered-out ids are never returned.
 
 ---
 
-## 4. Crate `textindex`: BM25 keyword search
+## 4. `textindex`: BM25 keyword search
 
-### Data structures
-
-```rust
-pub struct InvertedIndex {
-    postings: HashMap<TermId, Vec<Posting>>,   // sorted by doc id
-    vocab: HashMap<String, TermId>,
-    doc_len: Vec<u32>,                         // indexed by InternalId
-    total_len: u64,
-    doc_count: u32,
-    params: Bm25Params,                        // k1 = 1.2, b = 0.75
-}
-pub struct Posting { doc: InternalId, tf: u16 }
+```cpp
+struct Posting { Id doc; std::uint16_t tf; };
+class InvertedIndex {
+    std::unordered_map<std::string, std::uint32_t> vocab_;
+    std::vector<std::vector<Posting>> postings_;   // by term id, sorted by doc
+    std::vector<std::uint32_t> doc_len_;
+    std::uint64_t total_len_ = 0;
+    std::uint32_t doc_count_ = 0;
+    float k1_ = 1.2f, b_ = 0.75f;
+};
 ```
-
-### Functions
 
 | Function | What it does |
 |---|---|
-| `fn tokenize(text: &str) -> Vec<String>` | Unicode word split, lowercase, stop-word removal, optional Porter stemming (`rust-stemmers`). |
-| `fn add_document(&mut self, id, text)` | Counts term frequencies and appends postings. Updates `doc_len`, `total_len`. The collection joins the document's `text_fields` (e.g. title + body) into one string before calling this. |
-| `fn remove_document(&mut self, id)` | Marks deleted; postings are cleaned during compaction. |
-| `fn idf(&self, term) -> f32` | `ln(1 + (N - df + 0.5) / (df + 0.5))`. |
-| `fn score(&self, query_terms, doc) -> f32` | Standard BM25: `Σ idf · tf·(k1+1) / (tf + k1·(1 - b + b·len/avg_len))`. |
-| `fn search(&self, query: &str, k, filter) -> Vec<(InternalId, f32)>` | Term-at-a-time scoring into an accumulator, then a top-k heap. Later: WAND pruning for long postings lists. |
+| `std::vector<std::string> tokenize(std::string_view)` | UTF-8 word split, lowercase, stop words, optional Porter stemmer. |
+| `void add_document(Id, std::string_view text)` | The collection joins the document's `text_fields` first. Counts term frequencies, appends postings. |
+| `void remove_document(Id)` | Marks deleted; postings cleaned on compaction. |
+| `float idf(term)` | `ln(1 + (N - df + 0.5) / (df + 0.5))`. |
+| `std::vector<Hit> search(query, k, filter)` | Term-at-a-time scoring into an accumulator, top-k heap. Later: WAND pruning. |
 
 ---
 
-## 5. Crate `filter`: metadata filtering
+## 5. `filter`: metadata filtering
 
-### Data model
-
-Each document can carry a flat JSON object of metadata. Supported value types: string, integer, float, bool, and list of strings.
-
-```rust
-pub enum FilterExpr {
-    Eq(String, Value), Ne(String, Value),
-    Gt(String, f64), Gte(String, f64), Lt(String, f64), Lte(String, f64),
-    In(String, Vec<Value>),
-    And(Vec<FilterExpr>), Or(Vec<FilterExpr>), Not(Box<FilterExpr>),
-}
+```cpp
+struct FilterExpr {
+    enum class Op { Eq, Ne, Gt, Gte, Lt, Lte, In, And, Or, Not };
+    Op op;
+    std::string field;
+    nlohmann::json value;
+    std::vector<FilterExpr> children;
+};
 ```
 
 JSON form (Mongo style): `{"lang": "en", "year": {"$gte": 2020}, "$or": [{"tag": "rust"}, {"tag": "go"}]}`
 
-### Storage
+Storage:
 
-- **Keyword fields** (string, bool): `HashMap<(field, value), RoaringBitmap>`. `Eq` and `In` become bitmap lookups and unions.
-- **Numeric fields**: `BTreeMap<OrderedFloat<f64>, RoaringBitmap>` per field, so range filters are a range scan and a union.
-- **Raw metadata**: `Vec<Option<Box<Metadata>>>` by id, returned in results.
-
-### Functions
+- Keyword fields (string, bool): `unordered_map<pair<field, value>, roaring::Roaring>`.
+- Numeric fields: `std::map<double, roaring::Roaring>` per field, so ranges are a range scan + union.
+- Raw metadata per id, returned in results.
 
 | Function | What it does |
 |---|---|
-| `fn parse(json: &serde_json::Value) -> Result<FilterExpr, FilterError>` | Validates operators and types; errors become HTTP 400. |
-| `fn index(&mut self, id, meta: &Metadata)` | Adds the id to each matching bitmap. |
-| `fn unindex(&mut self, id)` | Removes the id from all bitmaps. |
-| `fn evaluate(&self, expr) -> RoaringBitmap` | `And` = intersection, `Or` = union, `Not` = all-ids minus set. |
-| `fn selectivity(&self, expr) -> f64` | `matching / total`, used by the query planner. |
+| `FilterExpr parse(const json&)` | Validates operators and types; throws `BadRequest`. |
+| `void index(Id, const json& meta)` / `void unindex(Id)` | Maintains the bitmaps. |
+| `roaring::Roaring evaluate(const FilterExpr&)` | And = intersect, Or = union, Not = all minus set. |
+| `double selectivity(const FilterExpr&)` | `matching / total`, for the planner. |
 
 ---
 
-## 6. Crate `engine`: collections, hybrid search, query planner
+## 6. `engine`: collections, hybrid search, query planner
 
-### Collection
-
-```rust
-pub struct Collection {
-    name: String,
-    config: CollectionConfig,        // dim, metric, hnsw params, text fields
-    ids: IdMap,                      // String <-> InternalId
-    hnsw: Hnsw,
-    text: RwLock<InvertedIndex>,
-    meta: RwLock<MetadataStore>,
-    wal: Wal,
-    stats: CollectionStats,
-}
+```cpp
+class Collection {
+    std::string name_;
+    CollectionConfig cfg_;            // dim, metric, hnsw params, text fields
+    IdMap ids_;                       // string <-> Id
+    Hnsw hnsw_;
+    InvertedIndex text_;   std::shared_mutex text_mu_;
+    MetadataStore meta_;   std::shared_mutex meta_mu_;
+    Wal wal_;
+};
 ```
 
-### CollectionManager functions
-
 | Function | What it does |
 |---|---|
-| `fn open(data_dir) -> Result<Self>` | Loads each collection: snapshot, then WAL replay. |
-| `fn create(&self, name, config) -> Result<Arc<Collection>>` | Validates the name, creates its folder, writes `config.json`. |
-| `fn get(&self, name) -> Option<Arc<Collection>>` | Read-locked map lookup. |
-| `fn drop(&self, name) -> Result<()>` | Removes it from the map, then deletes the folder. |
-
-### Collection functions
-
-| Function | What it does |
-|---|---|
-| `fn upsert(&self, docs: Vec<Document>) -> Result<UpsertResult>` | Validates the dimension and normalises for cosine. Writes **one WAL record for the whole batch** and fsyncs it. Then for each doc: if the id exists, tombstone the old internal id; assign a new internal id and point the user id at it in `IdMap`; insert into HNSW, BM25 and metadata (HNSW inserts run in parallel with `rayon`). Internal ids are assigned in WAL order, so replaying the WAL gives the same ids. |
-| `fn delete(&self, ids: Vec<String>) -> Result<usize>` | WAL first, then tombstone in all three indexes. |
-| `fn get(&self, id) -> Option<Document>` | Returns the vector and metadata. |
-| `fn search(&self, req: SearchRequest) -> Result<Vec<Hit>>` | Entry point; uses the planner below. |
-| `fn snapshot(&self) -> Result<()>` | Writes a snapshot and truncates the WAL (section 7). |
+| `CollectionManager::open(data_dir)` | Loads each collection: snapshot, then WAL replay. |
+| `create(name, cfg)`, `get(name)`, `drop(name)` | Map guarded by `std::shared_mutex`. |
+| `Collection::upsert(docs)` | Validate, write **one WAL record per batch** and sync it, then: tombstone the old id if the user id exists, take a new id, update `IdMap`, insert into HNSW (thread pool), BM25 and metadata. Ids are assigned in WAL order so replay gives the same ids. |
+| `remove(ids)` | WAL first, then tombstone everywhere. |
+| `get(id)` | Vector + metadata. |
+| `search(req)` | Runs the planner below. |
+| `snapshot()` | Section 7. |
 
 ### Query planner
 
 ```
-fn plan(req, filter_bitmap) -> Plan
+plan(req, filter_bits):
     sel = matching / total
-    if req has no vector         → KeywordOnly
-    if sel == 0                  → Empty
-    if matching < 2_000 or sel < 0.01
-                                 → BruteForce over the matching ids  (exact, fast when the set is small)
-    else                         → HnswFiltered with ef = max(ef, k / sel) capped at 1_000
-    if req.text present          → also run BM25 and fuse
+    no vector                       → KeywordOnly
+    sel == 0                        → Empty
+    matching < 2000 or sel < 0.01   → BruteForce over matching ids
+    else                            → HnswFiltered, ef = min(max(ef, k / sel), 1000)
+    text present                    → also BM25, then fuse
 ```
-
-The thresholds are settings and will be tuned from benchmark results.
 
 ### Hybrid search
 
-```rust
-pub enum Fusion {
-    Rrf { k: u32 },                    // default, k = 60
-    Weighted { alpha: f32 },           // alpha * vector + (1 - alpha) * bm25, after min-max normalisation
-}
-```
-
 | Function | What it does |
 |---|---|
-| `fn hybrid_search(&self, req) -> Vec<Hit>` | Runs vector and BM25 searches in parallel (`rayon::join`), each for `k * 4` candidates, then fuses. |
-| `fn rrf(lists: &[Vec<(InternalId, f32)>], k) -> Vec<(InternalId, f32)>` | `score(d) = Σ 1 / (k + rank_i(d))`. Needs only ranks, so the two score scales do not need to match. |
-| `fn weighted(vec, bm25, alpha)` | Min-max normalises each list, then combines. |
-| `fn to_hits(&self, scored) -> Vec<Hit>` | Maps internal ids to user ids and attaches metadata and, if asked, the vector. |
+| `hybrid_search(req)` | Vector and BM25 searches in parallel (thread pool), `k * 4` candidates each, then fuse. |
+| `rrf(lists, k = 60)` | `score(d) = Σ 1 / (k + rank_i(d))`. Uses only ranks, so score scales don't matter. |
+| `weighted(vec, bm25, alpha)` | Min-max normalise each list, then `alpha * vec + (1 - alpha) * bm25`. |
 
 ---
 
-## 7. Crate `storage`: WAL, snapshots and recovery
-
-### Folder layout
+## 7. `storage`: WAL, snapshots and recovery
 
 ```
-data/
-└── <collection>/
-    ├── config.json
-    ├── snapshot-000042/          # latest complete snapshot (written to tmp dir, then renamed)
-    │   ├── vectors.bin           # raw f32, little-endian
-    │   ├── graph.bin             # levels + neighbour lists
-    │   ├── text.bin              # vocab + postings (bincode)
-    │   ├── meta.bin              # metadata + id map (bincode)
-    │   └── MANIFEST              # lsn, counts, crc32 of each file
-    └── wal/
-        ├── 000000000043.log
-        └── 000000000044.log      # active segment
+data/<collection>/
+├── config.json
+├── snapshot-000042/   vectors.bin · graph.bin · text.bin · meta.bin · MANIFEST (lsn, counts, crc32)
+└── wal/000000000043.log, 000000000044.log (active)
 ```
 
-### WAL record format
+WAL record:
 
 ```
-┌─────────┬─────────┬──────────┬─────────┬──────────────────┐
-│ len u32 │ crc u32 │ lsn u64  │ type u8 │ payload (bincode) │
-└─────────┴─────────┴──────────┴─────────┴──────────────────┘
-type: 1 = Upsert(batch)  2 = Delete(ids)  3 = CreateCollection  4 = DropCollection
+┌─────────┬─────────┬──────────┬─────────┬─────────────────┐
+│ len u32 │ crc u32 │ lsn u64  │ type u8 │ payload         │
+└─────────┴─────────┴──────────┴─────────┴─────────────────┘
+type: 1 Upsert(batch) · 2 Delete(ids) · 3 CreateCollection · 4 DropCollection
 ```
 
-`crc` covers `lsn + type + payload`. A record with a wrong checksum or a cut-off length marks the end of the valid log (a torn write from a crash).
-
-### Functions
+`crc` (CRC-32C) covers `lsn + type + payload`. A bad checksum or cut-off length marks the end of the valid log (torn write).
 
 | Function | What it does |
 |---|---|
-| `Wal::open(dir) -> Result<(Wal, Vec<Record>)>` | Opens the segments in order and returns the records to replay. |
-| `fn append(&self, rec: &Record) -> Result<Lsn>` | Encodes, writes, then syncs according to `SyncPolicy`. |
-| `enum SyncPolicy { Always, GroupCommit { max_delay_ms }, Never }` | `GroupCommit` (default) batches writers that arrive within a few ms into one `fsync`. Writers wait on a channel until their record is synced. |
-| `fn rotate(&self)` | Starts a new segment after 64 MB. |
-| `fn truncate_before(&self, lsn)` | Deletes segments that a snapshot fully covers. |
-| `fn write_snapshot(col, dir) -> Result<Lsn>` | Takes a consistent view (read locks), writes to `snapshot-tmp/`, fsyncs the files and the folder, renames to `snapshot-<lsn>/`, then truncates the WAL. |
-| `fn recover(dir) -> Result<Collection>` | Loads the newest snapshot with a valid MANIFEST, then replays WAL records with `lsn > snapshot_lsn`. |
+| `Wal::open(dir) -> records to replay` | Reads segments in order. |
+| `Lsn append(const Record&)` | Encode, write, sync per `SyncPolicy`. |
+| `SyncPolicy { Always, GroupCommit, Never }` | GroupCommit (default): writers arriving within a few ms share one `fsync` / `FlushFileBuffers`; each waits on a condition variable until its record is durable. |
+| `rotate()`, `truncate_before(lsn)` | 64 MB segments; drop segments covered by a snapshot. |
+| `write_snapshot(col, dir)` | Consistent view under shared locks → `snapshot-tmp/` → flush files and folder → atomic rename → truncate WAL. |
+| `recover(dir)` | Newest snapshot with a valid MANIFEST + replay records with `lsn > snapshot_lsn`. |
 
-### Crash-safety tests
-
-- Kill the process at random points during upserts (fault-injection test harness); after restart every acknowledged write must be present.
-- Corrupt the last bytes of the WAL; recovery must stop cleanly at the last good record.
-- Corrupt a snapshot file; recovery must fall back to the previous snapshot plus a longer WAL replay.
+Crash tests: kill the process at random points; every acknowledged write must survive. Corrupt the WAL tail; recovery stops cleanly. Corrupt a snapshot; fall back to the previous one.
 
 ---
 
-## 8. Crate `server`: HTTP API and middleware
+## 8. `server`: HTTP API and middleware
 
-Built with `axum` + `tokio` + `tower`. Handlers are thin: parse, call `engine`, map errors. CPU-heavy work (search, insert) runs in `tokio::task::spawn_blocking` (or a dedicated `rayon` pool) so it does not block the async runtime.
+Transport: **cpp-httplib** (thread-pool HTTP server). On top of it the project has its **own middleware chain**, so every layer is plain, testable C++:
 
-### Middleware stack (outermost first)
+```cpp
+struct Context {
+    const httplib::Request& req;
+    httplib::Response& res;
+    std::string request_id;
+    Role role = Role::None;
+    std::chrono::steady_clock::time_point start, deadline;
+};
+using Next = std::function<void(Context&)>;
+class Middleware {
+public:
+    virtual ~Middleware() = default;
+    virtual void handle(Context& ctx, const Next& next) = 0;
+};
+class Pipeline {               // builds next() chains once at startup
+public:
+    Pipeline& use(std::unique_ptr<Middleware>);
+    void run(Context&, const Handler& final_handler);
+};
+```
 
-| # | Layer | Purpose | Notes |
+### Middleware chain (outermost first)
+
+| # | Middleware | Purpose | Result on failure |
 |---|---|---|---|
-| 1 | `SetRequestIdLayer` / `PropagateRequestIdLayer` | Gives every request an `x-request-id` (UUID v7) and returns it. | From `tower-http`. |
-| 2 | `TraceLayer` | Structured logs per request: method, path, status, latency, request id. | `tracing` + JSON output. |
-| 3 | `MetricsLayer` (custom) | Prometheus counters and histograms: `http_requests_total{route,status}`, `http_request_duration_seconds{route}`. | Served on `/metrics`. |
-| 4 | `CatchPanicLayer` | Turns a panic into a 500 with a JSON body instead of dropping the connection. | |
-| 5 | `TimeoutLayer` | Default 10 s; search requests can set a lower `timeout_ms`. | Returns 408. |
-| 6 | `RequestBodyLimitLayer` | Default 32 MB, so a huge upsert cannot exhaust memory. | Returns 413. |
-| 7 | `CompressionLayer` / `DecompressionLayer` | gzip / zstd for large result sets and upserts. | |
-| 8 | `CorsLayer` | Off by default; allow-list from config. | |
-| 9 | `AuthLayer` (custom) | Checks `Authorization: Bearer <key>`. Keys stored as SHA-256 hashes, compared in constant time. Roles: `read`, `write`, `admin`. | Skipped for `/health`. Returns 401 / 403. |
-| 10 | `RateLimitLayer` (custom) | Token bucket per API key (`governor`). Separate limits for reads and writes. | Returns 429 with `retry-after`. |
-| 11 | `ConcurrencyLimitLayer` | Caps in-flight heavy requests so latency stays stable under load. | |
+| 1 | `RequestId` | Reads or makes `x-request-id` (UUID v7), echoes it back. | |
+| 2 | `AccessLog` | One JSON log line per request: method, path, status, latency, request id (spdlog). | |
+| 3 | `Metrics` | `http_requests_total{route,status}`, `http_request_duration_seconds{route}` histogram; served at `/metrics` in Prometheus text format. | |
+| 4 | `Recover` | Catches every exception: `hve::Error` → its status; anything else → 500 with the request id, details only in logs. | 500 |
+| 5 | `Timeout` | Sets `ctx.deadline` (default 10 s, or `timeout_ms` from the request); search checks it between steps. | 408 |
+| 6 | `BodyLimit` | Rejects bodies over 32 MB. | 413 |
+| 7 | `Cors` | Off by default; allow-list from config. | |
+| 8 | `Auth` | `Authorization: Bearer <key>`; keys stored as SHA-256, compared in constant time. Roles `read`, `write`, `admin`. `/health` skips it. | 401 / 403 |
+| 9 | `RateLimit` | Token bucket per API key, separate read/write budgets. | 429 + `retry-after` |
+| 10 | `ConcurrencyLimit` | Caps in-flight heavy requests (semaphore) to keep latency stable. | 503 |
 
-Custom middleware is written as `tower::Layer` + `Service`, or with `axum::middleware::from_fn_with_state` when it is simple:
+Example:
 
-```rust
-async fn auth(
-    State(keys): State<Arc<ApiKeys>>,
-    mut req: Request,
-    next: Next,
-) -> Result<Response, ApiError> {
-    let token = bearer_token(req.headers()).ok_or(ApiError::Unauthorized)?;
-    let role = keys.verify(token).ok_or(ApiError::Unauthorized)?;
-    if requires_write(req.method()) && role < Role::Write {
-        return Err(ApiError::Forbidden);
+```cpp
+class Auth final : public Middleware {
+public:
+    void handle(Context& ctx, const Next& next) override {
+        if (ctx.req.path == "/health") return next(ctx);
+        auto token = bearer_token(ctx.req);
+        if (!token) throw Unauthorized("missing bearer token");
+        auto role = keys_.verify(*token);           // constant-time compare
+        if (!role) throw Unauthorized("invalid api key");
+        if (is_write(ctx.req) && *role < Role::Write) throw Forbidden("write access needed");
+        ctx.role = *role;
+        next(ctx);
     }
-    req.extensions_mut().insert(role);
-    Ok(next.run(req).await)
-}
+private:
+    ApiKeys keys_;
+};
 ```
 
-### Handlers
+### Routes
 
 | Handler | Route |
 |---|---|
-| `create_collection` | `POST /v1/collections` |
-| `list_collections` | `GET /v1/collections` |
-| `get_collection` | `GET /v1/collections/{name}` |
-| `drop_collection` | `DELETE /v1/collections/{name}` |
+| `create_collection` / `list_collections` | `POST` / `GET /v1/collections` |
+| `get_collection` / `drop_collection` | `GET` / `DELETE /v1/collections/{name}` |
 | `upsert` | `POST /v1/collections/{name}/points` |
 | `get_point` | `GET /v1/collections/{name}/points/{id}` |
 | `delete_points` | `POST /v1/collections/{name}/points/delete` |
 | `search` | `POST /v1/collections/{name}/search` |
 | `snapshot` | `POST /v1/collections/{name}/snapshot` (admin) |
-| `health` | `GET /health` |
-| `metrics` | `GET /metrics` |
+| `health`, `metrics` | `GET /health`, `GET /metrics` |
 
-Full request and response shapes are in [API.md](API.md).
+Request/response shapes: [API.md](API.md).
 
 ### Errors
 
-```rust
-pub enum ApiError {
-    BadRequest(String),        // 400: bad JSON, wrong dimension, bad filter
-    Unauthorized, Forbidden,   // 401, 403
-    NotFound(String),          // 404
-    Conflict(String),          // 409: collection exists
-    PayloadTooLarge,           // 413
-    TooManyRequests,           // 429
-    Internal(anyhow::Error),   // 500: logged with request id, details hidden from the client
-}
+```cpp
+struct Error : std::runtime_error { int status; std::string code; };
+struct BadRequest : Error {};      // 400
+struct Unauthorized : Error {};    // 401
+struct Forbidden : Error {};       // 403
+struct NotFound : Error {};        // 404
+struct Conflict : Error {};        // 409
 ```
 
-Every error body: `{"error": {"code": "bad_request", "message": "...", "request_id": "..."}}`.
+Body: `{"error": {"code": "bad_request", "message": "...", "request_id": "..."}}`.
 
 ### Config
 
-Loaded from `config.toml`, overridable by env vars (`HVE_` prefix):
+`config.toml` (toml++), overridable by `HVE_*` env vars:
 
 ```toml
 [server]
 bind = "0.0.0.0:8080"
+threads = 16
 request_timeout_ms = 10000
 max_body_bytes = 33554432
 
 [storage]
 data_dir = "./data"
-wal_sync = "group_commit"     # always | group_commit | never
+wal_sync = "group_commit"
 group_commit_ms = 5
 snapshot_every_ops = 100000
 
@@ -438,7 +401,7 @@ write_rps = 50
 
 ### Graceful shutdown
 
-On SIGTERM / Ctrl-C: stop accepting connections, let in-flight requests finish (up to 30 s), flush and fsync the WAL, then exit. The next start replays the WAL as usual.
+On SIGINT/SIGTERM (Ctrl-C on Windows): stop accepting, let in-flight requests finish (up to 30 s), flush and sync the WAL, exit.
 
 ---
 
@@ -446,40 +409,37 @@ On SIGTERM / Ctrl-C: stop accepting connections, let in-flight requests finish (
 
 | Structure | Lock | Why |
 |---|---|---|
-| `CollectionManager.map` | `RwLock<HashMap>` | Rare writes (create/drop). |
-| HNSW neighbour lists | One `RwLock` per node | Inserts lock only the nodes they touch, so many inserts and searches run at the same time. |
-| HNSW entry point | `RwLock` | Changes rarely. |
-| `VectorStore`, HNSW `nodes` | Append-only chunked lists (`boxcar`) + atomic length | Readers never see a moved buffer; a node becomes visible only after its vector and links are written. |
-| BM25 index, metadata | `RwLock` | Simple first; can become sharded later. |
-| WAL | `Mutex` on the writer + group-commit channel | Keeps records in order. |
+| `CollectionManager` map | `std::shared_mutex` | Rare writes. |
+| HNSW storage (vectors, nodes) | `grow_mu_` shared for insert/search, exclusive only to grow | No reader ever sees a moved buffer. |
+| HNSW link lists | one `std::shared_mutex` per node per layer | Inserts lock only what they touch. |
+| HNSW entry point | `std::atomic` + mutex for updates | Read on every search, changed rarely. |
+| Tombstones | `std::atomic<bool>` per node | Lock-free check during search. |
+| BM25, metadata | `std::shared_mutex` | Simple first; shard later if needed. |
+| WAL | mutex + group-commit condition variable | Keeps records in order. |
 
-Lock order to avoid deadlock: manager → collection → WAL → indexes; inside HNSW, always lock neighbour lists one at a time, never two at once.
+Lock order: manager → collection → WAL → indexes. Inside HNSW a thread holds at most **one** link-list lock at a time (copy the list, then unlock), so it cannot deadlock.
+
+Sanitizers: the CI runs the tests under ThreadSanitizer and AddressSanitizer (Linux/Clang).
 
 ---
 
 ## 10. Benchmarks
 
-Measured against **FAISS `IndexHNSWFlat`** (same `M` and `ef`) and **pgvector** (HNSW index) on:
-
-- **SIFT1M**: 1M × 128-d, L2
-- **GloVe-100**: 1.2M × 100-d, cosine
-
-Reported: recall@10, queries per second (1 thread and all threads), p50/p99 latency, build time, memory. A recall-vs-QPS curve is made by sweeping `ef_search` over 16…512. See [BENCHMARKS.md](BENCHMARKS.md).
+Against **FAISS `IndexHNSWFlat`** (same `M`, `ef`) and **pgvector** (HNSW) on SIFT1M (L2) and GloVe-100 (cosine): recall@10, QPS (1 thread / all threads), p50/p99, build time, memory, recall-vs-QPS curve over `ef_search` 16…512. See [BENCHMARKS.md](BENCHMARKS.md).
 
 ---
 
 ## 11. Tech choices
 
-| Need | Crate |
+| Need | Library |
 |---|---|
-| HTTP | `axum`, `tower`, `tower-http`, `tokio` |
-| Parallel CPU work | `rayon` |
-| Locks | `parking_lot` |
-| Append-only concurrent lists | `boxcar` |
-| Small inline lists | `smallvec` |
-| Bitmaps | `roaring` |
-| Serialisation | `serde`, `serde_json`, `bincode` |
-| Checksums | `crc32fast` |
-| Logs / metrics | `tracing`, `tracing-subscriber`, `metrics`, `metrics-exporter-prometheus` |
-| Rate limiting | `governor` |
-| Testing | `proptest`, `criterion` (micro-benchmarks) |
+| Language / build | C++20, CMake ≥ 3.24, MSVC / GCC / Clang |
+| HTTP server | cpp-httplib |
+| JSON | nlohmann/json |
+| Bitmaps | CRoaring |
+| Logging | spdlog |
+| Config | toml++ |
+| Checksums | CRC-32C (own, table-based) |
+| Tests | GoogleTest |
+| Micro-benchmarks | Google Benchmark |
+| Dependencies | CMake `FetchContent`, pinned versions |

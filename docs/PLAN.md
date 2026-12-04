@@ -2,7 +2,7 @@
 
 Each part ends with something that runs and is tested, so the repo is always in a working state. Each part builds on the one before it.
 
-| Part | Name | Crates | Main result |
+| Part | Name | Modules | Main result |
 |---|---|---|---|
 | 1 | Foundations + HNSW core | `vecore`, `hnsw` | In-memory ANN index with recall ≥ 0.95 |
 | 2 | Durability | `storage` | Data survives crashes and restarts |
@@ -17,9 +17,9 @@ Each part ends with something that runs and is tested, so the repo is always in 
 **Goal:** a correct, concurrent HNSW index in memory.
 
 Tasks
-- Cargo workspace, CI (GitHub Actions: `fmt`, `clippy`, `test`)
-- `vecore`: `Metric`, `l2_sq`, `dot`, `cosine_dist`, `normalize`, AVX2/NEON versions with runtime detection, chunked `VectorStore`
-- `hnsw`: `random_level`, `search_layer`, `select_neighbors_heuristic`, `insert`, `shrink_connections`, `search`, tombstone delete
+- CMake project, CI (GitHub Actions: build + test on Linux and Windows, plus ThreadSanitizer and AddressSanitizer)
+- `vecore`: `Metric`, `l2_sq`, `dot`, `cosine_distance`, `normalize`, AVX2 versions with runtime CPU detection
+- `hnsw`: `random_level`, `search_layer`, `select_neighbors` (heuristic), `insert`, `add_link`, `search`, tombstone delete
 - Generation-stamp visited set
 - Brute-force search for checking results
 
@@ -27,7 +27,7 @@ Done when
 - SIMD and scalar results match (property tests)
 - Recall@10 ≥ 0.95 on 10k random vectors with `ef = 64`
 - 8-thread concurrent insert gives the same recall as single-thread
-- Criterion micro-benchmarks for the distance functions and for search
+- Google Benchmark micro-benchmarks for the distance functions and for search
 
 ---
 
@@ -74,7 +74,7 @@ Tasks
 - `engine`: `CollectionManager`, `Collection` (upsert, delete, get, search, snapshot), `IdMap`
 - Query planner (BM25-only, brute force, filtered HNSW)
 - Hybrid search: RRF and weighted fusion
-- `server`: axum routes and handlers from API.md, `ApiError`, config loading
+- `server`: cpp-httplib routes and handlers from API.md, error mapping, config loading
 - Middleware: request id, tracing, metrics, catch-panic, timeout, body limit, compression, CORS, auth, rate limit, concurrency limit
 - Graceful shutdown, Dockerfile
 

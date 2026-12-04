@@ -1,6 +1,6 @@
 # hnsw-vector-engine
 
-A vector search engine written from scratch in Rust. It has its own HNSW index, a write-ahead log for durability, hybrid search (BM25 keywords plus vectors), metadata filtering, and a small HTTP API.
+A vector search engine written from scratch in C++20. It has its own HNSW index, a write-ahead log for durability, hybrid search (BM25 keywords plus vectors), metadata filtering, and a small HTTP API.
 
 No Pinecone, no FAISS inside the engine. FAISS and pgvector are used only as baselines in the benchmarks.
 
@@ -17,7 +17,7 @@ Vector databases are central to every RAG system, but most projects only call on
 | BM25 inverted index | Keyword search |
 | Hybrid fusion (RRF / weighted) | Merges keyword and vector results |
 | Metadata filtering | `where: {"lang": "en", "year": {"$gte": 2020}}` during the graph walk |
-| HTTP API (axum) | Collections, upsert, delete, search, stats |
+| HTTP API (cpp-httplib + own middleware chain) | Collections, upsert, delete, search, stats |
 
 ## Documents
 
@@ -29,16 +29,18 @@ Vector databases are central to every RAG system, but most projects only call on
 
 ```
 hnsw-vector-engine/
-├── Cargo.toml                 # workspace
-├── crates/
-│   ├── vecore/                # distance functions, vector types (SIMD)
+├── CMakeLists.txt
+├── include/hve/               # public headers, one folder per module
+├── src/
+│   ├── vecore/                # distance functions (scalar + AVX2)
 │   ├── hnsw/                  # HNSW graph index
 │   ├── textindex/             # tokenizer + BM25 inverted index
 │   ├── filter/                # metadata store + filter expressions
 │   ├── storage/               # WAL, snapshots, recovery
 │   ├── engine/                # collections, hybrid search, query planner
-│   └── server/                # axum HTTP API + middleware
-├── bench/                     # benchmark runner, FAISS/pgvector baselines (Python)
+│   └── server/                # HTTP API + middleware chain
+├── tests/                     # GoogleTest
+├── bench/                     # Google Benchmark + FAISS/pgvector baselines (Python)
 └── docs/
 ```
 

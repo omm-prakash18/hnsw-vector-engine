@@ -15,7 +15,7 @@ Both files include exact ground-truth neighbours, so recall needs no extra compu
 
 | System | Setup |
 |---|---|
-| hnsw-vector-engine | In-process (Rust crate) and over HTTP |
+| hnsw-vector-engine | In-process (C++ library) and over HTTP |
 | FAISS `IndexHNSWFlat` | Python, same `M = 16`, `efConstruction = 200` |
 | pgvector | PostgreSQL 16, `CREATE INDEX ... USING hnsw (embedding vector_l2_ops) WITH (m = 16, ef_construction = 200)` for SIFT; `vector_cosine_ops` for GloVe. Search width set with `SET hnsw.ef_search = ...` |
 
@@ -38,7 +38,7 @@ Both files include exact ground-truth neighbours, so recall needs no extra compu
 
 `bench/` will hold:
 
-- `run_engine.rs`: Criterion-style runner for this engine
+- `run_engine.cpp`: runner for this engine (reads the HDF5 files converted to `.fvecs`)
 - `run_faiss.py`, `run_pgvector.py`: baselines
 - `plot.py`: draws the recall-vs-QPS chart into `bench/results/`
 
