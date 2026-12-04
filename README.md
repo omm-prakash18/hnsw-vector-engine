@@ -44,13 +44,13 @@ hnsw-vector-engine/
 
 ## Roadmap
 
-1. `vecore`: distance functions with scalar and SIMD versions, plus tests
-2. `hnsw`: insert, search, delete (tombstones); recall test against brute force
-3. `storage`: WAL append and replay, snapshots, crash-recovery tests
-4. `textindex` + `filter`: BM25 and metadata filters
-5. `engine`: collections, hybrid search, query planner
-6. `server`: HTTP API, middleware, metrics
-7. `bench`: SIFT1M and GloVe-100 runs against FAISS HNSW and pgvector; publish results
+The work is split into 5 parts (details and "done when" checks in [docs/PLAN.md](docs/PLAN.md)):
+
+1. **Foundations + HNSW core**: `vecore`, `hnsw`
+2. **Durability**: `storage` (WAL, snapshots, recovery)
+3. **Keyword search + filters**: `textindex`, `filter`
+4. **Engine + HTTP API**: `engine`, `server`
+5. **Benchmarks + polish**: FAISS and pgvector comparison
 
 ## License
 
