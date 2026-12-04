@@ -258,14 +258,27 @@ plan(req, filter_bits):
 
 ## 7. `storage`: WAL, snapshots and recovery
 
+*Built in Part 2.* Files: `include/hve/storage/`, `src/storage/`.
+
 ```
-data/<collection>/
-├── config.json
-├── snapshot-000042/   vectors.bin · graph.bin · text.bin · meta.bin · MANIFEST (lsn, counts, crc32)
-└── wal/000000000043.log, 000000000044.log (active)
+<index dir>/
+├── index.conf                          dim, metric, HNSW parameters (written atomically)
+├── snapshot-00000000000000000300/      graph.bin · MANIFEST
+├── snapshot-00000000000000000500/      newest; the older one is the fallback
+└── wal/00000000000000000301.log, …/00000000000000000501.log (active)
 ```
 
-WAL record:
+Later parts add `text.bin` and `meta.bin` to each snapshot for BM25 and metadata.
+
+### Building blocks
+
+| Piece | What it does |
+|---|---|
+| `AppendFile` | Append-only file on a raw OS handle (`open`/`write`/`fsync`, `_wopen`/`_write`/`_commit` on Windows). No user-space buffer, so once `write_all()` returns the bytes survive a process crash; `sync()` makes them survive power loss. |
+| `sync_path`, `sync_dir`, `write_file_atomic` | Flush a file; flush a directory so creates/renames are durable (POSIX; NTFS journals them itself); temp-file + sync + rename. |
+| `crc32c` | CRC-32C, slicing-by-8, chainable. |
+
+### WAL record
 
 ```
 ┌─────────┬─────────┬──────────┬─────────┬─────────────────┐
@@ -274,18 +287,53 @@ WAL record:
 type: 1 Upsert(batch) · 2 Delete(ids) · 3 CreateCollection · 4 DropCollection
 ```
 
-`crc` (CRC-32C) covers `lsn + type + payload`. A bad checksum or cut-off length marks the end of the valid log (torn write).
+`crc` covers `lsn + type + payload`. LSNs start at 1 and have no gaps. Segment files are named after their first LSN.
 
 | Function | What it does |
 |---|---|
-| `Wal::open(dir) -> records to replay` | Reads segments in order. |
-| `Lsn append(const Record&)` | Encode, write, sync per `SyncPolicy`. |
-| `SyncPolicy { Always, GroupCommit, Never }` | GroupCommit (default): writers arriving within a few ms share one `fsync` / `FlushFileBuffers`; each waits on a condition variable until its record is durable. |
-| `rotate()`, `truncate_before(lsn)` | 64 MB segments; drop segments covered by a snapshot. |
-| `write_snapshot(col, dir)` | Consistent view under shared locks → `snapshot-tmp/` → flush files and folder → atomic rename → truncate WAL. |
-| `recover(dir)` | Newest snapshot with a valid MANIFEST + replay records with `lsn > snapshot_lsn`. |
+| `Wal::open(dir, opts)` | Reads every segment in order, checks checksums and that LSNs are consecutive. A cut-off or bad record at the end of the **last** segment is a torn write: the file is cut back to the last good record. The same in an **older** segment throws `CorruptionError`. Returns the records to replay. |
+| `Lsn write(type, payload)` | Encodes and writes one record (in the OS, not yet on disk). |
+| `wait_durable(lsn)` | Group commit: waits up to `group_commit_window` (1 ms) for another writer's fsync to cover it, otherwise fsyncs itself, covering everyone written so far. |
+| `append` | `write` + `wait_durable`. |
+| `SyncPolicy` | `Always` (fsync per record), `GroupCommit` (default), `Never` (OS only). |
+| `rotate()`, `truncate_through(lsn)` | New segment at 64 MB; delete segments whose records are all ≤ lsn. |
+| `advance_to(lsn)` | After loading a snapshot newer than the log (e.g. the WAL was lost), continue numbering after it. |
 
-Crash tests: kill the process at random points; every acknowledged write must survive. Corrupt the WAL tail; recovery stops cleanly. Corrupt a snapshot; fall back to the previous one.
+A failed write puts the WAL in a failed state; it must be reopened (recovery then cuts off any half-written record).
+
+### Snapshots
+
+| Function | What it does |
+|---|---|
+| `write_snapshot(root, lsn, parts)` | Writes each part into `snapshot-tmp-<lsn>/`, syncs each file, writes `MANIFEST` (size + CRC-32C per file, then `end`), syncs the folder, renames it to `snapshot-<lsn>/` (the commit point), syncs the parent. |
+| `verify_snapshot` | Header, LSN, every file's size and checksum, and the `end` line. |
+| `latest_valid_snapshot` | Newest snapshot that verifies; damaged ones are skipped and reported. |
+| `prune_snapshots(keep)`, `remove_temp_snapshots` | Keep the newest N; delete half-written temp folders. |
+| `Hnsw::save` / `Hnsw::load` | Binary graph format including the RNG state, so a loaded index continues exactly like the original. `load` validates every id, level and link count. |
+
+### `DurableHnsw`: putting it together
+
+```
+insert_batch(vecs):
+    shared lock (snapshot waits for in-flight writes)
+    lock order_mu:  first = hnsw.reserve(n);  lsn = wal.write(Upsert{first, n, vectors})
+    wal.wait_durable(lsn)                      ← the write is now durable
+    hnsw.insert_reserved(first + i, vec_i)     ← then it goes into memory
+    return ids
+```
+
+Ids are reserved under the same lock that orders WAL records, so **id order = LSN order** and replay recreates the same id → vector mapping. If a WAL write fails, the index stops accepting writes (reserved ids could never be filled).
+
+`snapshot()`: exclusive lock (writers pause, searches continue) → save graph at `last_lsn` → rotate WAL → prune to the newest 2 snapshots → delete WAL segments covered by the **older** kept snapshot, so falling back to it still has the WAL it needs.
+
+`open()`: read `index.conf` (stored params win; dim/metric must match) → remove temp snapshots → load newest valid snapshot (or start empty) → open WAL (repairs a torn tail) → refuse if records between the snapshot and the WAL are missing → replay records after the snapshot. `recovery()` reports what happened.
+
+### Tests
+
+- WAL: replay, binary payloads, torn tail cut and log continues, bad checksum on the last record, corruption in an older segment, rotation + truncation, `advance_to`, 8 concurrent writers under each `SyncPolicy` (unique, gap-free LSNs).
+- Snapshots: save/load round trip, loaded index continues identically, truncated/garbage data rejected, damaged newest snapshot falls back, truncated MANIFEST, temp folders, pruning.
+- Durable: restart replays WAL, deletes survive, snapshot + WAL tail, WAL trimming, damaged snapshot → older snapshot + longer replay, torn WAL tail, snapshot with the WAL deleted, config mismatch, concurrent writers with a snapshot in the middle.
+- **SIGKILL (Linux):** a child process inserts and reports each acknowledged id; the parent kills it with `SIGKILL` mid-stream, reopens, and checks every acknowledged id holds the right vector.
 
 ---
 

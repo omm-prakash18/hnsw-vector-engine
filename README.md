@@ -4,7 +4,7 @@ A vector search engine written from scratch in C++20. It has its own HNSW index,
 
 No Pinecone, no FAISS inside the engine. FAISS and pgvector are used only as baselines in the benchmarks.
 
-> Status: **Part 1 of 5 done.** Distance kernels (scalar + AVX2) and a concurrent HNSW index, tested on Linux and Windows, under AddressSanitizer and ThreadSanitizer. Recall@10 ≥ 0.95 at ef = 64 on uniform and clustered data.
+> Status: **Part 2 of 5 done.** Concurrent HNSW index with AVX2 distance kernels (recall@10 ≥ 0.95 at ef = 64), plus a write-ahead log with group commit, checksummed snapshots and crash recovery, including a real SIGKILL test. Tested on Linux and Windows, under AddressSanitizer and ThreadSanitizer.
 
 ## Build and test
 
@@ -61,7 +61,7 @@ hnsw-vector-engine/
 The work is split into 5 parts (details and "done when" checks in [docs/PLAN.md](docs/PLAN.md)):
 
 1. **Foundations + HNSW core**: `vecore`, `hnsw` ✅
-2. **Durability**: `storage` (WAL, snapshots, recovery)
+2. **Durability**: `storage` (WAL, snapshots, recovery) ✅
 3. **Keyword search + filters**: `textindex`, `filter`
 4. **Engine + HTTP API**: `engine`, `server`
 5. **Benchmarks + polish**: FAISS and pgvector comparison

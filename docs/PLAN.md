@@ -12,7 +12,7 @@ Each part ends with something that runs and is tested, so the repo is always in 
 
 ---
 
-## Part 1: Foundations + HNSW core
+## Part 1: Foundations + HNSW core ✅
 
 **Goal:** a correct, concurrent HNSW index in memory.
 
@@ -31,7 +31,7 @@ Done when
 
 ---
 
-## Part 2: Durability (WAL, snapshots, recovery)
+## Part 2: Durability (WAL, snapshots, recovery) ✅
 
 **Goal:** no acknowledged write is ever lost.
 
