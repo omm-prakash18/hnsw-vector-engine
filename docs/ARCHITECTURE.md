@@ -51,12 +51,18 @@ pub type InternalId = u32;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Metric { L2, Cosine, Dot }
 
-/// All vectors of a collection in one flat array: row i = vectors[i*dim .. (i+1)*dim]
+/// All vectors of a collection, stored in fixed-size chunks (e.g. 64k rows each).
+/// Row i lives in chunks[i / CHUNK][(i % CHUNK) * dim ..].
+/// Chunks are never moved or freed while the store is alive, so a reader holding
+/// a `&[f32]` stays valid even while writers append new rows.
 pub struct VectorStore {
     dim: usize,
-    data: Vec<f32>,
+    chunks: boxcar::Vec<Box<[f32]>>, // append-only, lock-free reads
+    len: AtomicU32,                  // rows that are fully written (Release on write, Acquire on read)
 }
 ```
+
+A plain `Vec<f32>` would not work here: when it grows it moves its buffer, which would break readers that are searching at the same time.
 
 ### Functions
 
@@ -69,7 +75,7 @@ pub struct VectorStore {
 | `fn distance_fn(m: Metric) -> fn(&[f32], &[f32]) -> f32` | Picks the function once per collection, so the hot loop has no `match`. |
 | `fn simd::l2_sq_avx2(a, b) -> f32` | AVX2 version using 8 lanes and FMA. Chosen at runtime with `is_x86_feature_detected!`. |
 | `fn simd::l2_sq_neon(a, b) -> f32` | ARM version. |
-| `VectorStore::push(&mut self, v: &[f32]) -> InternalId` | Appends a row and returns its id. |
+| `VectorStore::push(&self, v: &[f32]) -> InternalId` | Appends a row and returns its id. Takes `&self` so inserts can run while searches read. |
 | `VectorStore::get(&self, id) -> &[f32]` | Zero-copy slice of one row. |
 
 Tests: SIMD and scalar results must match within `1e-5` on random inputs (property tests with `proptest`).
@@ -103,15 +109,23 @@ pub struct Hnsw {
     metric: Metric,
     dist: fn(&[f32], &[f32]) -> f32,
     vectors: VectorStore,
-    /// links[layer][node] -> neighbour list. Layer 0 is dense; higher layers sparse.
-    layer0: Vec<RwLock<SmallVec<[InternalId; 32]>>>,
-    upper: Vec<HashMap<InternalId, RwLock<SmallVec<[InternalId; 16]>>>>,
-    levels: Vec<u8>,                 // top level of each node
+    /// One record per node, in an append-only chunked list (same idea as VectorStore),
+    /// so `insert(&self)` can add nodes while other threads search.
+    nodes: boxcar::Vec<Node>,
     entry_point: RwLock<Option<(InternalId, u8)>>,
-    deleted: RoaringBitmap,          // tombstones
+    deleted: RwLock<RoaringBitmap>,  // tombstones
     rng: Mutex<StdRng>,
 }
+
+pub struct Node {
+    level: u8,                                        // top layer of this node
+    /// links[l] = neighbours on layer l, for l in 0..=level.
+    /// Layer 0 holds up to m0 ids, higher layers up to m.
+    links: Box<[RwLock<SmallVec<[InternalId; 32]>>]>,
+}
 ```
+
+Keeping all layers of a node in one place means a node with level 0 (about 94% of nodes when m = 16) costs only one list, and no hash map lookup is needed on upper layers.
 
 ### Functions
 
@@ -131,7 +145,7 @@ pub struct Hnsw {
 
 ### Visited set
 
-A `Vec<u32>` of generation stamps, reused per thread (`thread_local!`). Marking a node visited means `stamp[id] = gen`. Starting a new query means `gen += 1`. This avoids clearing a large array or a hash set on every query.
+A `Vec<u32>` of generation stamps, reused per thread (`thread_local!`). Marking a node visited means `stamp[id] = gen`. Starting a new query means `gen += 1`. This avoids clearing a large array or a hash set on every query. Two details: the array is resized when the index has grown past it, and when `gen` wraps around to 0 the array is zeroed once so old stamps cannot look current.
 
 ### Filtered search
 
@@ -167,7 +181,7 @@ pub struct Posting { doc: InternalId, tf: u16 }
 | Function | What it does |
 |---|---|
 | `fn tokenize(text: &str) -> Vec<String>` | Unicode word split, lowercase, stop-word removal, optional Porter stemming (`rust-stemmers`). |
-| `fn add_document(&mut self, id, text)` | Counts term frequencies and appends postings. Updates `doc_len`, `total_len`. |
+| `fn add_document(&mut self, id, text)` | Counts term frequencies and appends postings. Updates `doc_len`, `total_len`. The collection joins the document's `text_fields` (e.g. title + body) into one string before calling this. |
 | `fn remove_document(&mut self, id)` | Marks deleted; postings are cleaned during compaction. |
 | `fn idf(&self, term) -> f32` | `ln(1 + (N - df + 0.5) / (df + 0.5))`. |
 | `fn score(&self, query_terms, doc) -> f32` | Standard BM25: `Σ idf · tf·(k1+1) / (tf + k1·(1 - b + b·len/avg_len))`. |
@@ -240,7 +254,7 @@ pub struct Collection {
 
 | Function | What it does |
 |---|---|
-| `fn upsert(&self, docs: Vec<Document>) -> Result<UpsertResult>` | Validates the dimension and normalises for cosine. Writes **one WAL record for the whole batch** and fsyncs it. Then for each doc: if the id exists, tombstone the old internal id; assign a new internal id; insert into HNSW, BM25 and metadata (insert in parallel with `rayon`). |
+| `fn upsert(&self, docs: Vec<Document>) -> Result<UpsertResult>` | Validates the dimension and normalises for cosine. Writes **one WAL record for the whole batch** and fsyncs it. Then for each doc: if the id exists, tombstone the old internal id; assign a new internal id and point the user id at it in `IdMap`; insert into HNSW, BM25 and metadata (HNSW inserts run in parallel with `rayon`). Internal ids are assigned in WAL order, so replaying the WAL gives the same ids. |
 | `fn delete(&self, ids: Vec<String>) -> Result<usize>` | WAL first, then tombstone in all three indexes. |
 | `fn get(&self, id) -> Option<Document>` | Returns the vector and metadata. |
 | `fn search(&self, req: SearchRequest) -> Result<Vec<Hit>>` | Entry point; uses the planner below. |
@@ -435,7 +449,7 @@ On SIGTERM / Ctrl-C: stop accepting connections, let in-flight requests finish (
 | `CollectionManager.map` | `RwLock<HashMap>` | Rare writes (create/drop). |
 | HNSW neighbour lists | One `RwLock` per node | Inserts lock only the nodes they touch, so many inserts and searches run at the same time. |
 | HNSW entry point | `RwLock` | Changes rarely. |
-| `VectorStore` | Append-only, pre-allocated in chunks | Readers never see a moved buffer. |
+| `VectorStore`, HNSW `nodes` | Append-only chunked lists (`boxcar`) + atomic length | Readers never see a moved buffer; a node becomes visible only after its vector and links are written. |
 | BM25 index, metadata | `RwLock` | Simple first; can become sharded later. |
 | WAL | `Mutex` on the writer + group-commit channel | Keeps records in order. |
 
@@ -461,6 +475,8 @@ Reported: recall@10, queries per second (1 thread and all threads), p50/p99 late
 | HTTP | `axum`, `tower`, `tower-http`, `tokio` |
 | Parallel CPU work | `rayon` |
 | Locks | `parking_lot` |
+| Append-only concurrent lists | `boxcar` |
+| Small inline lists | `smallvec` |
 | Bitmaps | `roaring` |
 | Serialisation | `serde`, `serde_json`, `bincode` |
 | Checksums | `crc32fast` |

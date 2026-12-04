@@ -17,7 +17,7 @@ Both files include exact ground-truth neighbours, so recall needs no extra compu
 |---|---|
 | hnsw-vector-engine | In-process (Rust crate) and over HTTP |
 | FAISS `IndexHNSWFlat` | Python, same `M = 16`, `efConstruction = 200` |
-| pgvector | PostgreSQL 16, `CREATE INDEX ... USING hnsw (embedding vector_l2_ops) WITH (m = 16, ef_construction = 200)` |
+| pgvector | PostgreSQL 16, `CREATE INDEX ... USING hnsw (embedding vector_l2_ops) WITH (m = 16, ef_construction = 200)` for SIFT; `vector_cosine_ops` for GloVe. Search width set with `SET hnsw.ef_search = ...` |
 
 ## Metrics
 

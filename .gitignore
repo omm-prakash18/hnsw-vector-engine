@@ -1,0 +1,6 @@
+/target
+/data
+*.hdf5
+bench/results/*.csv
+.env
+
