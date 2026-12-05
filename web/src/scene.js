@@ -5,26 +5,26 @@ const LAYER_GAP = 2.7;
 const RADIUS = 9;
 const N = 420;
 
-const COLORS = {
-  layer: [new THREE.Color("#5b6cff"), new THREE.Color("#7c5cff"), new THREE.Color("#a35cff"), new THREE.Color("#d05cff")],
-  path: new THREE.Color("#ffd166"),
-  visit: new THREE.Color("#22d3b5"),
-  result: new THREE.Color("#ff5d8f"),
-  query: new THREE.Color("#ffffff"),
-};
+// Colours come from the page's CSS variables, so the scene follows light/dark mode.
+function palette() {
+  const css = (v) => new THREE.Color(getComputedStyle(document.documentElement).getPropertyValue(v).trim());
+  const ink = css("--ink"), paper = css("--paper"), accent = css("--accent");
+  // Higher layers are darker: fewer, more important nodes.
+  const layer = [0.55, 0.38, 0.22, 0.08].map((t) => ink.clone().lerp(paper, t));
+  return { layer, ink, paper, path: accent, visit: ink.clone().lerp(accent, 0.45), result: accent };
+}
 
-function glowTexture() {
+function dotTexture() {
   const c = document.createElement("canvas");
   c.width = c.height = 64;
   const g = c.getContext("2d");
-  const grd = g.createRadialGradient(32, 32, 0, 32, 32, 32);
-  grd.addColorStop(0, "rgba(255,255,255,1)");
-  grd.addColorStop(0.25, "rgba(255,255,255,0.85)");
-  grd.addColorStop(0.6, "rgba(255,255,255,0.18)");
-  grd.addColorStop(1, "rgba(255,255,255,0)");
-  g.fillStyle = grd;
-  g.fillRect(0, 0, 64, 64);
-  return new THREE.CanvasTexture(c);
+  g.fillStyle = "#fff";
+  g.beginPath();
+  g.arc(32, 32, 28, 0, Math.PI * 2);
+  g.fill();
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
 }
 
 export function startScene(canvas, { onHops } = {}) {
@@ -32,7 +32,7 @@ export function startScene(canvas, { onHops } = {}) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   const scene = new THREE.Scene();
-  scene.fog = new THREE.FogExp2(0x07060f, 0.028);
+  const COLORS = palette();
   const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 200);
   const pivot = new THREE.Group();
   scene.add(pivot);
@@ -55,7 +55,7 @@ export function startScene(canvas, { onHops } = {}) {
   const L = hnsw.maxLevel;
   const pos = (id, layer) => new THREE.Vector3(hnsw.pts[id][0], (layer - L / 2) * LAYER_GAP, hnsw.pts[id][1]);
 
-  const tex = glowTexture();
+  const tex = dotTexture();
   const layers = [];
   for (let l = 0; l <= L; l++) {
     const ids = hnsw.pts.map((_, i) => i).filter((i) => hnsw.levels[i] >= l);
@@ -72,9 +72,8 @@ export function startScene(canvas, { onHops } = {}) {
     geo.setAttribute("position", new THREE.BufferAttribute(p, 3));
     geo.setAttribute("color", new THREE.BufferAttribute(col, 3));
     const mat = new THREE.PointsMaterial({
-      size: l === 0 ? 0.42 : 0.55 + l * 0.12,
-      map: tex, vertexColors: true, transparent: true, depthWrite: false,
-      blending: THREE.AdditiveBlending, sizeAttenuation: true,
+      size: l === 0 ? 0.22 : 0.28 + l * 0.06,
+      map: tex, vertexColors: true, transparent: true, alphaTest: 0.5, sizeAttenuation: true,
     });
     const points = new THREE.Points(geo, mat);
     pivot.add(points);
@@ -89,21 +88,21 @@ export function startScene(canvas, { onHops } = {}) {
     const eg = new THREE.BufferGeometry();
     eg.setAttribute("position", new THREE.Float32BufferAttribute(seg, 3));
     const edges = new THREE.LineSegments(eg, new THREE.LineBasicMaterial({
-      color: COLORS.layer[l], transparent: true, opacity: l === 0 ? 0.1 : 0.22, depthWrite: false, blending: THREE.AdditiveBlending,
+      color: COLORS.layer[l], transparent: true, opacity: l === 0 ? 0.16 : 0.3, depthWrite: false,
     }));
     pivot.add(edges);
 
     // Layer plate.
     const plate = new THREE.Mesh(
-      new THREE.RingGeometry(RADIUS + 0.4, RADIUS + 0.55, 96),
-      new THREE.MeshBasicMaterial({ color: COLORS.layer[l], transparent: true, opacity: 0.35, side: THREE.DoubleSide }),
+      new THREE.RingGeometry(RADIUS + 0.4, RADIUS + 0.46, 128),
+      new THREE.MeshBasicMaterial({ color: COLORS.layer[l], transparent: true, opacity: 0.45, side: THREE.DoubleSide }),
     );
     plate.rotation.x = -Math.PI / 2;
     plate.position.y = (l - L / 2) * LAYER_GAP;
     pivot.add(plate);
     const disc = new THREE.Mesh(
       new THREE.CircleGeometry(RADIUS + 0.4, 96),
-      new THREE.MeshBasicMaterial({ color: COLORS.layer[l], transparent: true, opacity: 0.035, side: THREE.DoubleSide, depthWrite: false }),
+      new THREE.MeshBasicMaterial({ color: COLORS.layer[l], transparent: true, opacity: 0.025, side: THREE.DoubleSide, depthWrite: false }),
     );
     disc.rotation.x = -Math.PI / 2;
     disc.position.y = plate.position.y;
@@ -117,25 +116,25 @@ export function startScene(canvas, { onHops } = {}) {
   hnsw.levels.forEach((lv, id) => { if (lv > 0) vseg.push(...pos(id, 0).toArray(), ...pos(id, lv).toArray()); });
   const vg = new THREE.BufferGeometry();
   vg.setAttribute("position", new THREE.Float32BufferAttribute(vseg, 3));
-  pivot.add(new THREE.LineSegments(vg, new THREE.LineBasicMaterial({ color: 0x8a7dff, transparent: true, opacity: 0.08 })));
+  pivot.add(new THREE.LineSegments(vg, new THREE.LineBasicMaterial({ color: COLORS.ink, transparent: true, opacity: 0.06 })));
 
   // ---- search animation objects ---------------------------------------------
-  const comet = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, color: COLORS.path, blending: THREE.AdditiveBlending, depthWrite: false }));
-  comet.scale.setScalar(1.3);
+  const comet = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, color: COLORS.path, depthWrite: false }));
+  comet.scale.setScalar(0.5);
   pivot.add(comet);
   const MAX_TRAIL = 400;
   const trailGeo = new THREE.BufferGeometry();
   trailGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(MAX_TRAIL * 3), 3));
   trailGeo.setDrawRange(0, 0);
-  const trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ color: COLORS.path, transparent: true, opacity: 0.95 }));
+  const trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ color: COLORS.path }));
   pivot.add(trail);
   const beamGeo = new THREE.CylinderGeometry(0.03, 0.03, (L + 1.2) * LAYER_GAP, 8, 1, true);
-  const beam = new THREE.Mesh(beamGeo, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.35 }));
+  const beam = new THREE.Mesh(beamGeo, new THREE.MeshBasicMaterial({ color: COLORS.ink, transparent: true, opacity: 0.12 }));
   pivot.add(beam);
   const qMarkers = [];
   for (let l = 0; l <= L; l++) {
     const m = new THREE.Mesh(new THREE.RingGeometry(0.25, 0.36, 32),
-      new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.8, side: THREE.DoubleSide }));
+      new THREE.MeshBasicMaterial({ color: COLORS.ink, transparent: true, opacity: 0.5, side: THREE.DoubleSide }));
     m.rotation.x = -Math.PI / 2;
     pivot.add(m);
     qMarkers.push(m);
@@ -213,8 +212,8 @@ export function startScene(canvas, { onHops } = {}) {
       } else if (a.mark) {
         setColor(a.mark[0], a.mark[1], a.mark[2]);
         if (a.ring !== undefined) {
-          const ring = new THREE.Mesh(new THREE.RingGeometry(0.32, 0.42, 32),
-            new THREE.MeshBasicMaterial({ color: COLORS.result, transparent: true, opacity: 0.9, side: THREE.DoubleSide }));
+          const ring = new THREE.Mesh(new THREE.RingGeometry(0.3, 0.38, 48),
+            new THREE.MeshBasicMaterial({ color: COLORS.result, side: THREE.DoubleSide }));
           ring.rotation.x = -Math.PI / 2;
           ring.position.copy(pos(a.ring, 0)).add(new THREE.Vector3(0, 0.02, 0));
           ring.userData.born = clock.elapsedTime;
@@ -261,7 +260,7 @@ export function startScene(canvas, { onHops } = {}) {
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
     // On wide screens push the graph right so the headline stays readable.
-    pivot.position.x = w > 900 ? 6.5 : 0;
+    pivot.position.x = w > 900 ? 8.5 : 0;
     camera.position.set(0, 9.5, w > 900 ? 27 : 32);
   }
   window.addEventListener("resize", resize);
@@ -279,11 +278,10 @@ export function startScene(canvas, { onHops } = {}) {
     if (!reduceMotion) pivot.rotation.y += dt * 0.06;
     camera.position.x += (mouse.x * 4 - camera.position.x) * 0.03;
     camera.lookAt(pivot.position.x * 0.6, -0.5 - mouse.y * 2, 0);
-    const pulse = 1 + 0.25 * Math.sin(clock.elapsedTime * 5);
-    comet.scale.setScalar(1.1 * pulse);
     for (const r of resultRings) {
-      const age = clock.elapsedTime - r.userData.born;
-      r.scale.setScalar(1 + 0.35 * Math.sin(age * 4) ** 2);
+      // Each ring grows in once (critically damped feel), then holds still.
+      const k = Math.min(1, (clock.elapsedTime - r.userData.born) / 0.35);
+      r.scale.setScalar(0.4 + 0.6 * (1 - (1 - k) ** 3));
     }
     renderer.render(scene, camera);
   });

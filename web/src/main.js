@@ -13,33 +13,6 @@ try {
   console.warn("WebGL unavailable", e);
 }
 
-// ---- pipeline -----------------------------------------------------------------
-const MW = [
-  ["RequestId", "Keeps a sane X-Request-Id from the client or makes a UUIDv7, and echoes it back."],
-  ["AccessLog", "Writes one JSON line per request: route, status, latency, key name. Never the key."],
-  ["Metrics", "Prometheus counters, a latency histogram and points per collection at /metrics."],
-  ["Cors", "Allow-listed origins only; answers preflight requests with 204."],
-  ["Recover", "Turns every exception into a JSON error with a stable code. 500s hide internals."],
-  ["BodyLimit", "Rejects bodies over the limit with 413 before anything parses them."],
-  ["Auth", "Bearer keys stored as SHA-256 and compared in constant time. Roles: read < write < admin."],
-  ["RateLimit", "Token bucket per key with separate read and write budgets. 429 + Retry-After."],
-  ["Timeout", "Sets the deadline the search checks between steps. 408 when it passes."],
-  ["Concurrency", "Caps heavy requests in flight so latency stays flat under load. 503 when full."],
-];
-const pipe = $("#pipe");
-pipe.innerHTML =
-  
-  MW.map(([n], i) => `<button class="mw" data-i="${i}" style="--i:${i}"><span>${i + 1}</span>${n}</button>`).join("") +
-  `<div class="mw sink">Collection</div>`;
-pipe.addEventListener("pointerover", (e) => {
-  const b = e.target.closest(".mw[data-i]");
-  if (b) $("#pipe-desc").innerHTML = `<b>${MW[b.dataset.i][0]}</b>: ${esc(MW[b.dataset.i][1])}`;
-});
-pipe.addEventListener("focusin", (e) => {
-  const b = e.target.closest(".mw[data-i]");
-  if (b) $("#pipe-desc").innerHTML = `<b>${MW[b.dataset.i][0]}</b>: ${esc(MW[b.dataset.i][1])}`;
-});
-
 // ---- code samples ---------------------------------------------------------------
 const CODE = {
   Docker: `docker build -t hve .
@@ -76,7 +49,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 HVE_API_KEY=change-me-to-a-long-key ./build/hve_server`,
 };
-const ct = $("#code-tabs");
+const ct = $("#code-tabs");  // same .tab style as the dataset switch
 ct.innerHTML = Object.keys(CODE).map((k, i) => `<button class="tab${i ? "" : " on"}">${k}</button>`).join("");
 $("#code").textContent = CODE.Docker;
 ct.addEventListener("click", (e) => {
@@ -87,9 +60,10 @@ ct.addEventListener("click", (e) => {
 
 // ---- benchmarks -------------------------------------------------------------------
 const SYS = {
-  hve: { name: "hnsw-vector-engine", color: "#8b6cff" },
-  faiss: { name: "FAISS HNSWFlat", color: "#22d3b5" },
-  pgvector: { name: "pgvector", color: "#ff8a5b" },
+  // The accent marks this engine; the baselines stay neutral.
+  hve: { name: "hnsw-vector-engine", color: "var(--accent)" },
+  faiss: { name: "FAISS HNSWFlat", color: "var(--ink-2)" },
+  pgvector: { name: "pgvector", color: "var(--ink-3)" },
 };
 
 function stat(value, label) {
@@ -120,10 +94,10 @@ function drawChart(rows) {
     const pts = ann.filter((r) => r.system === k).sort((a, b) => a.ef - b.ef);
     if (!pts.length) return;
     const d = pts.map((r, j) => `${j ? "L" : "M"}${X(r.recall).toFixed(1)},${Y(r.qps).toFixed(1)}`).join("");
-    g += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2.5" class="line" style="--len:2000"/>`;
-    g += pts.map((r) => `<circle cx="${X(r.recall)}" cy="${Y(r.qps)}" r="5" fill="${s.color}" data-tip="${esc(
+    g += `<path d="${d}" fill="none" style="stroke:${s.color}" stroke-width="${k === "hve" ? 2.5 : 1.5}"/>`;
+    g += pts.map((r) => `<circle cx="${X(r.recall)}" cy="${Y(r.qps)}" r="${k === "hve" ? 4.5 : 3.5}" style="fill:${s.color}" data-tip="${esc(
       `${s.name} · ef ${r.ef}<br>recall ${r.recall.toFixed(3)} · ${Math.round(r.qps).toLocaleString()} QPS<br>p50 ${r.p50_ms.toFixed(3)} ms · p99 ${r.p99_ms.toFixed(3)} ms`)}"/>`).join("");
-    legend += `<g transform="translate(${m.l + 14} ${m.t + 14 + i * 20})"><rect width="12" height="12" rx="3" fill="${s.color}"/><text class="lg" x="18" y="10">${s.name}</text></g>`;
+    legend += `<g transform="translate(${m.l + 14} ${m.t + 14 + i * 20})"><rect width="12" height="3" y="5" style="fill:${s.color}"/><text class="lg" x="18" y="10">${s.name}</text></g>`;
   });
   svg.innerHTML = g + legend;
 }
@@ -203,7 +177,3 @@ $("#chart").addEventListener("pointermove", (e) => {
   tip.style.opacity = 1;
 });
 loadBench();
-
-// Reveal sections as they scroll in.
-const io = new IntersectionObserver((es) => es.forEach((e) => e.isIntersecting && e.target.classList.add("in")), { threshold: 0.12 });
-document.querySelectorAll(".section, .card").forEach((el) => io.observe(el));
