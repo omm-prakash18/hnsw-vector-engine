@@ -1,6 +1,6 @@
 # HTTP API
 
-Base URL: `http://localhost:8080`. All bodies are JSON. Every endpoint except `/health` needs `Authorization: Bearer <api-key>`.
+Base URL: `http://localhost:8080`. All bodies are JSON. Every endpoint except `/health` needs `Authorization: Bearer <api-key>` (unless the server runs with no keys configured). Every response carries `X-Request-Id`.
 
 ## Collections
 
@@ -111,8 +111,10 @@ Response:
 | 401 | `unauthorized` |
 | 403 | `forbidden` |
 | 404 | `not_found` |
+| 405 | `method_not_allowed` |
 | 408 | `timeout` |
 | 409 | `conflict` |
 | 413 | `payload_too_large` |
 | 429 | `rate_limited` |
 | 500 | `internal` |
+| 503 | `overloaded` |

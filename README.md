@@ -4,7 +4,7 @@ A vector search engine written from scratch in C++20. It has its own HNSW index,
 
 No Pinecone, no FAISS inside the engine. FAISS and pgvector are used only as baselines in the benchmarks.
 
-> Status: **Part 3 of 5 done.** Concurrent HNSW index with AVX2 distance kernels (recall@10 ≥ 0.95 at ef = 64); write-ahead log with group commit, checksummed snapshots and crash recovery (including a real SIGKILL test); BM25 keyword search with a Porter stemmer; Mongo-style metadata filters on Roaring bitmaps. Tested on Linux and Windows, under AddressSanitizer and ThreadSanitizer.
+> Status: **Part 4 of 5 done.** Concurrent HNSW index with AVX2 distance kernels; write-ahead log with group commit, snapshots and crash recovery; BM25 keyword search; Mongo-style metadata filters on Roaring bitmaps; collections with a query planner and hybrid (RRF / weighted) search; an HTTP API with its own middleware chain (auth, rate limits, metrics, request ids). Tested on Linux and Windows, under AddressSanitizer and ThreadSanitizer.
 
 ## Build and test
 
@@ -17,6 +17,16 @@ ctest --test-dir build -C Release --output-on-failure
 ```
 
 Benchmarks: run `build/hve_bench` (`build/Release/hve_bench.exe` on Windows).
+
+## Run the server
+
+```
+HVE_API_KEY=change-me-to-a-long-key ./build/hve_server            # or --config server.json
+curl -s localhost:8080/health
+curl -s -H "Authorization: Bearer change-me-to-a-long-key" -d '{"name":"docs","dim":3}' localhost:8080/v1/collections
+```
+
+Docker: `docker build -t hve . && docker run -p 8080:8080 -v hve-data:/data -e HVE_API_KEY=... hve`. See [docs/API.md](docs/API.md).
 
 ## Why
 
@@ -63,7 +73,7 @@ The work is split into 5 parts (details and "done when" checks in [docs/PLAN.md]
 1. **Foundations + HNSW core**: `vecore`, `hnsw` ✅
 2. **Durability**: `storage` (WAL, snapshots, recovery) ✅
 3. **Keyword search + filters**: `textindex`, `filter` ✅
-4. **Engine + HTTP API**: `engine`, `server`
+4. **Engine + HTTP API**: `engine`, `server` ✅
 5. **Benchmarks + polish**: FAISS and pgvector comparison
 
 ## License

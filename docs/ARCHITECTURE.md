@@ -138,7 +138,7 @@ Storage grows by doubling. Growth takes `grow_mu_` exclusively, so no reader eve
 | `std::vector<Hit> brute_force(query, k, filter)` | Exact search, used for recall tests and by the query planner for tiny filtered sets. |
 | `size()`, `deleted_count()`, `memory_bytes()`, `check_invariants()` | Stats and debug checks. |
 | `save(std::ostream&)`, `static load(std::istream&)` | Snapshot read/write (Part 2). |
-| `compact()` | Rebuild without tombstones when > 20% deleted (Part 4, background thread). |
+| `compact()` | Rebuild without tombstones when > 20% deleted (not built yet; snapshots + replay keep tombstones). |
 
 ### Visited set
 
@@ -372,117 +372,81 @@ Ids are reserved under the same lock that orders WAL records, so **id order = LS
 
 ## 8. `server`: HTTP API and middleware
 
-Transport: **cpp-httplib** (thread-pool HTTP server). On top of it the project has its **own middleware chain**, so every layer is plain, testable C++:
+Transport: **cpp-httplib** (thread pool, keep-alive). It only converts requests: `HttpServer` turns an `httplib::Request` into a plain `HttpRequest`, calls `App::handle`, and copies the `HttpResponse` back. Everything else is in the project's own middleware chain, which tests drive directly without sockets.
 
 ```cpp
 struct Context {
-    const httplib::Request& req;
-    httplib::Response& res;
+    HttpRequest& req;  HttpResponse& res;
     std::string request_id;
-    Role role = Role::None;
-    std::chrono::steady_clock::time_point start, deadline;
+    std::string route;            // route pattern, the metrics label
+    Role required;                // role the route needs (None = public)
+    bool heavy, write;            // concurrency limit / write rate budget
+    std::map<std::string, std::string> params;   // {name}, {id}
+    Role role;  std::string principal;           // set by Auth (key name, never the key)
+    Clock::time_point start;  std::optional<Clock::time_point> deadline;
 };
-using Next = std::function<void(Context&)>;
-class Middleware {
-public:
-    virtual ~Middleware() = default;
-    virtual void handle(Context& ctx, const Next& next) = 0;
-};
-class Pipeline {               // builds next() chains once at startup
-public:
-    Pipeline& use(std::unique_ptr<Middleware>);
-    void run(Context&, const Handler& final_handler);
-};
+using Next = std::function<void()>;
+using Middleware = std::function<void(Context&, const Next&)>;
+class Pipeline { void add(Middleware); void run(Context&, const Handler&) const; };
 ```
+
+The router matches the route **before** the chain runs, so Auth and RateLimit know which role and budget apply. Unknown paths still go through the whole chain (they need a key, then get 404/405).
 
 ### Middleware chain (outermost first)
 
 | # | Middleware | Purpose | Result on failure |
 |---|---|---|---|
-| 1 | `RequestId` | Reads or makes `x-request-id` (UUID v7), echoes it back. | |
-| 2 | `AccessLog` | One JSON log line per request: method, path, status, latency, request id (spdlog). | |
-| 3 | `Metrics` | `http_requests_total{route,status}`, `http_request_duration_seconds{route}` histogram; served at `/metrics` in Prometheus text format. | |
-| 4 | `Recover` | Catches every exception: `hve::Error` → its status; anything else → 500 with the request id, details only in logs. | 500 |
-| 5 | `Timeout` | Sets `ctx.deadline` (default 10 s, or `timeout_ms` from the request); search checks it between steps. | 408 |
-| 6 | `BodyLimit` | Rejects bodies over 32 MB. | 413 |
-| 7 | `Cors` | Off by default; allow-list from config. | |
-| 8 | `Auth` | `Authorization: Bearer <key>`; keys stored as SHA-256, compared in constant time. Roles `read`, `write`, `admin`. `/health` skips it. | 401 / 403 |
-| 9 | `RateLimit` | Token bucket per API key, separate read/write budgets. | 429 + `retry-after` |
-| 10 | `ConcurrencyLimit` | Caps in-flight heavy requests (semaphore) to keep latency stable. | 503 |
-
-Example:
-
-```cpp
-class Auth final : public Middleware {
-public:
-    void handle(Context& ctx, const Next& next) override {
-        if (ctx.req.path == "/health") return next(ctx);
-        auto token = bearer_token(ctx.req);
-        if (!token) throw Unauthorized("missing bearer token");
-        auto role = keys_.verify(*token);           // constant-time compare
-        if (!role) throw Unauthorized("invalid api key");
-        if (is_write(ctx.req) && *role < Role::Write) throw Forbidden("write access needed");
-        ctx.role = *role;
-        next(ctx);
-    }
-private:
-    ApiKeys keys_;
-};
-```
+| 1 | `RequestId` | Keeps a sane client `X-Request-Id` (≤128 chars of `[A-Za-z0-9-_.]`), otherwise makes a UUIDv7; echoes it back. | |
+| 2 | `AccessLog` | One JSON line per request: ts, request id, method, path, route, status, ms, principal, remote. | |
+| 3 | `Metrics` | `hve_http_requests_total{method,route,status}`, `hve_http_request_duration_seconds{route}` histogram, in-flight gauge, points and last LSN per collection. | |
+| 4 | `Cors` | Only when `cors_origins` is set. Answers preflight with 204; adds headers to errors too (it sits outside Recover). | |
+| 5 | `Recover` | `HttpError` → its status; `BadRequest`/`FilterError`/bad JSON → 400; `NotFound` 404; `Conflict` 409; `Timeout` 408; anything else → 500 with no details (details go to the log). | 4xx / 500 |
+| 6 | `BodyLimit` | Body or `Content-Length` over `max_body_bytes` (32 MB). | 413 |
+| 7 | `Auth` | `Authorization: Bearer <key>`; keys stored as SHA-256 (own implementation), every key compared in constant time. Roles `read` < `write` < `admin`. Public routes (`/health`) skip it. No keys configured → auth off. | 401 / 403 |
+| 8 | `RateLimit` | Token bucket per key, separate read/write budgets, burst = 1 s worth. | 429 + `Retry-After` |
+| 9 | `Timeout` | Sets the deadline (`request_timeout_ms`, or a smaller `timeout_ms` from the search body). Search checks it between steps. | 408 |
+| 10 | `ConcurrencyLimit` | Caps in-flight heavy requests (search, upsert, snapshot). | 503 + `Retry-After` |
 
 ### Routes
 
-| Handler | Route |
-|---|---|
-| `create_collection` / `list_collections` | `POST` / `GET /v1/collections` |
-| `get_collection` / `drop_collection` | `GET` / `DELETE /v1/collections/{name}` |
-| `upsert` | `POST /v1/collections/{name}/points` |
-| `get_point` | `GET /v1/collections/{name}/points/{id}` |
-| `delete_points` | `POST /v1/collections/{name}/points/delete` |
-| `search` | `POST /v1/collections/{name}/search` |
-| `snapshot` | `POST /v1/collections/{name}/snapshot` (admin) |
-| `health`, `metrics` | `GET /health`, `GET /metrics` |
+| Route | Role | Heavy |
+|---|---|---|
+| `GET /health` | public | |
+| `GET /metrics` | read | |
+| `POST /v1/collections` · `GET /v1/collections` | write · read | |
+| `GET /v1/collections/{name}` · `DELETE …/{name}` | read · admin | |
+| `POST /v1/collections/{name}/points` | write | ✓ |
+| `GET /v1/collections/{name}/points/{id}` | read | |
+| `POST /v1/collections/{name}/points/delete` | write | |
+| `POST /v1/collections/{name}/search` | read | ✓ |
+| `POST /v1/collections/{name}/snapshot` | admin | ✓ |
 
 Request/response shapes: [API.md](API.md).
 
 ### Errors
 
-```cpp
-struct Error : std::runtime_error { int status; std::string code; };
-struct BadRequest : Error {};      // 400
-struct Unauthorized : Error {};    // 401
-struct Forbidden : Error {};       // 403
-struct NotFound : Error {};        // 404
-struct Conflict : Error {};        // 409
-```
-
-Body: `{"error": {"code": "bad_request", "message": "...", "request_id": "..."}}`.
+Engine errors (`hve/engine/errors.hpp`): `BadRequest` (an `invalid_argument`), `NotFound`, `Conflict`, `Timeout`. The server adds `HttpError{status, code, headers}` for its own failures (401, 403, 405, 413, 429, 503). Body: `{"error": {"code": "bad_request", "message": "...", "request_id": "..."}}`.
 
 ### Config
 
-`config.toml` (toml++), overridable by `HVE_*` env vars:
+A JSON file (`--config server.json`) overridden by env vars. JSON instead of TOML keeps the dependency list short (nlohmann/json is already there).
 
-```toml
-[server]
-bind = "0.0.0.0:8080"
-threads = 16
-request_timeout_ms = 10000
-max_body_bytes = 33554432
-
-[storage]
-data_dir = "./data"
-wal_sync = "group_commit"
-group_commit_ms = 5
-snapshot_every_ops = 100000
-
-[limits]
-read_rps = 500
-write_rps = 50
+```json
+{
+  "bind": "0.0.0.0:8080", "threads": 8, "data_dir": "./data",
+  "request_timeout_ms": 10000, "max_body_bytes": 33554432,
+  "wal_sync": "group_commit", "group_commit_us": 1000, "snapshot_every_ops": 100000,
+  "read_rps": 500, "write_rps": 50, "max_inflight_heavy": 64,
+  "cors_origins": ["https://app.example"],
+  "api_keys": [{"name": "ci", "sha256": "<sha256 of the key>", "role": "read"}]
+}
 ```
+
+Env: `HVE_BIND`, `HVE_DATA_DIR`, `HVE_THREADS`, `HVE_API_KEY` (plain key, admin role, ≥16 chars), `HVE_READ_RPS`, `HVE_WRITE_RPS`, `HVE_WAL_SYNC`, `HVE_SNAPSHOT_EVERY_OPS`, `HVE_LOG_REQUESTS`.
 
 ### Graceful shutdown
 
-On SIGINT/SIGTERM (Ctrl-C on Windows): stop accepting, let in-flight requests finish (up to 30 s), flush and sync the WAL, exit.
+SIGINT/SIGTERM: stop accepting, let in-flight requests finish, snapshot every collection (so the next start skips WAL replay), exit. Logging is a small JSON-lines writer to stdout instead of spdlog. Response compression is left to a reverse proxy, as is TLS.
 
 ---
 
@@ -518,8 +482,8 @@ Against **FAISS `IndexHNSWFlat`** (same `M`, `ef`) and **pgvector** (HNSW) on SI
 | HTTP server | cpp-httplib |
 | JSON | nlohmann/json 3.11 |
 | Bitmaps | CRoaring 4.2 |
-| Logging | spdlog |
-| Config | toml++ |
+| Logging | own JSON-lines writer (stdout) |
+| Config | JSON file + `HVE_*` env vars |
 | Checksums | CRC-32C (own, table-based) |
 | Tests | GoogleTest |
 | Micro-benchmarks | Google Benchmark |

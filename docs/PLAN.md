@@ -66,7 +66,7 @@ Done when
 
 ---
 
-## Part 4: Engine + HTTP API
+## Part 4: Engine + HTTP API ✅
 
 **Goal:** a usable server.
 
