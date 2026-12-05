@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>hnsw-vector-engine: vector search from scratch in C++20</title>
+    <meta name="description" content="A vector search engine written from scratch in C++20: HNSW index, write-ahead log, hybrid BM25 + vector search, metadata filters and an HTTP API." />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='6' r='3' fill='%237c5cff'/><circle cx='7' cy='24' r='3' fill='%2322d3b5'/><circle cx='25' cy='24' r='3' fill='%2322d3b5'/><path d='M16 6L7 24M16 6l9 18M7 24h18' stroke='%23a8a3ff' stroke-width='1.5'/></svg>" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <nav class="nav">
+      <a class="brand" href="#top"><span class="dot"></span>hnsw-vector-engine</a>
+      <div class="links">
+        <a href="#how">How it works</a>
+        <a href="#pipeline">Pipeline</a>
+        <a href="#bench">Benchmarks</a>
+        <a href="#api">API</a>
+        <a class="gh" href="https://github.com/omm-prakash18/hnsw-vector-engine" target="_blank" rel="noopener">GitHub ↗</a>
+      </div>
+    </nav>
+
+    <header id="top" class="hero">
+      <canvas id="scene"></canvas>
+      <div class="hero-text">
+        <p class="eyebrow">C++20 · from scratch · open source</p>
+        <h1>Vector search,<br /><span class="grad">built layer by layer.</span></h1>
+        <p class="lede">
+          An HNSW index, a crash-safe write-ahead log, BM25 + vector hybrid search, metadata filters and an
+          HTTP API. No vector library underneath.
+        </p>
+        <div class="cta">
+          <a class="btn primary" href="#bench">See the benchmarks</a>
+          <a class="btn" href="https://github.com/omm-prakash18/hnsw-vector-engine" target="_blank" rel="noopener">View source</a>
+        </div>
+        <p class="hint">The graph behind this text is a real HNSW index built in your browser. <b>Click it</b> to search for a new point and watch the greedy descent through the layers.</p>
+      </div>
+      <div class="legend" id="legend">
+        <span><i class="sw q"></i>query</span><span><i class="sw p"></i>search path</span><span><i class="sw r"></i>top-k result</span>
+        <span id="hops"></span>
+      </div>
+    </header>
+
+    <section class="stats" id="stats"></section>
+
+    <section id="how" class="section">
+      <h2>How it works</h2>
+      <p class="sub">Five libraries, each tested on its own, then put together behind one HTTP server.</p>
+      <div class="grid">
+        <article class="card"><h3>HNSW graph</h3><p>Layered proximity graph with concurrent inserts, AVX2 distance kernels picked at runtime, tombstone deletes and a checked invariant suite.</p><code>hve::Hnsw</code></article>
+        <article class="card"><h3>Write-ahead log</h3><p>CRC-32C framed records, group commit, segment rotation, torn-tail repair and atomic snapshots. Survives a SIGKILL test in CI.</p><code>hve::Wal</code></article>
+        <article class="card"><h3>BM25 keywords</h3><p>Own tokenizer and Porter stemmer, an inverted index with exact top-k scoring and compaction.</p><code>hve::InvertedIndex</code></article>
+        <article class="card"><h3>Metadata filters</h3><p>Mongo-style <code>$eq $in $gte $and $or $not</code> compiled to Roaring bitmaps, so the planner knows selectivity before it searches.</p><code>hve::MetadataStore</code></article>
+        <article class="card"><h3>Query planner</h3><p>Exact scan for tiny filters, a widened HNSW beam for selective ones, plain HNSW otherwise. Hybrid results fused with RRF or weights.</p><code>hve::Collection</code></article>
+        <article class="card"><h3>HTTP API</h3><p>cpp-httplib transport with its own middleware chain: auth, rate limits, timeouts, Prometheus metrics and request ids.</p><code>hve::server::App</code></article>
+      </div>
+    </section>
+
+    <section id="pipeline" class="section">
+      <h2>The request pipeline</h2>
+      <p class="sub">Every request passes through ten middlewares before it reaches a collection. Hover one to see what it does.</p>
+      <div class="pipe" id="pipe"></div>
+      <p class="pipe-desc" id="pipe-desc">&nbsp;</p>
+    </section>
+
+    <section id="bench" class="section">
+      <h2>Benchmarks</h2>
+      <p class="sub" id="bench-sub">Same parameters for every system (M = 16, ef_construction = 200, one search thread), on the same GitHub Actions machine.</p>
+      <div class="tabs" id="ds-tabs"></div>
+      <div class="chart-wrap">
+        <svg id="chart" viewBox="0 0 720 420" role="img" aria-label="Recall versus queries per second"></svg>
+        <div class="tooltip" id="tip"></div>
+      </div>
+      <div class="bench-grid">
+        <div><h3>Filtered search</h3><div id="filtered"></div></div>
+        <div><h3>Hybrid quality (BEIR SciFact)</h3><div id="hybrid"></div></div>
+      </div>
+      <p class="note" id="bench-note"></p>
+    </section>
+
+    <section id="api" class="section">
+      <h2>Try the API</h2>
+      <p class="sub">Run the server locally or with Docker, then talk to it with plain JSON.</p>
+      <div class="code-tabs" id="code-tabs"></div>
+      <pre class="code"><code id="code"></code></pre>
+    </section>
+
+    <footer class="foot">
+      <p>MIT licensed · <a href="https://github.com/omm-prakash18/hnsw-vector-engine">github.com/omm-prakash18/hnsw-vector-engine</a></p>
+    </footer>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
