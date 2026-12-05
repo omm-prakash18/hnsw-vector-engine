@@ -24,7 +24,7 @@ jobs:
         ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 20
-          --shm-size 1g
+          --shm-size 2g
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

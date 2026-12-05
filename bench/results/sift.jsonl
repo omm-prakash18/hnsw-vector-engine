@@ -1,0 +1,35 @@
+{"system":"hve","kind":"build","n":100000,"dim":128,"threads":4,"build_s":7.08,"memory_mb":71.8}
+{"system":"hve","kind":"ann","ef":16,"recall":0.8748,"qps":31670.8,"p50_ms":0.0309,"p99_ms":0.0497}
+{"system":"hve","kind":"ann","ef":32,"recall":0.9520,"qps":18885.4,"p50_ms":0.0529,"p99_ms":0.0777}
+{"system":"hve","kind":"ann","ef":64,"recall":0.9875,"qps":10813.6,"p50_ms":0.0933,"p99_ms":0.1306}
+{"system":"hve","kind":"ann","ef":128,"recall":0.9968,"qps":5809.1,"p50_ms":0.1746,"p99_ms":0.2352}
+{"system":"hve","kind":"ann","ef":256,"recall":0.9984,"qps":3340.9,"p50_ms":0.3056,"p99_ms":0.4010}
+{"system":"hve","kind":"ann","ef":512,"recall":0.9986,"qps":1838.8,"p50_ms":0.5503,"p99_ms":0.7383}
+{"system":"hve","kind":"filtered","selectivity":1,"ef":64,"method":"hnsw_filtered","recall":0.9994,"qps":18.4,"p50_ms":54.3903,"p99_ms":60.6819}
+{"system":"hve","kind":"filtered","selectivity":1,"ef":128,"method":"hnsw_filtered","recall":0.9994,"qps":19.2,"p50_ms":51.4545,"p99_ms":76.1604}
+{"system":"hve","kind":"filtered","selectivity":1,"ef":256,"method":"hnsw_filtered","recall":0.9994,"qps":20.8,"p50_ms":47.8855,"p99_ms":55.2561}
+{"system":"hve","kind":"filtered","selectivity":1,"ef":0,"method":"brute_force","recall":0.9999,"qps":51114.0,"p50_ms":0.0192,"p99_ms":0.0272}
+{"system":"hve","kind":"filtered","selectivity":10,"ef":64,"method":"hnsw_filtered","recall":0.9973,"qps":243.1,"p50_ms":4.1064,"p99_ms":5.4329}
+{"system":"hve","kind":"filtered","selectivity":10,"ef":128,"method":"hnsw_filtered","recall":0.9973,"qps":177.1,"p50_ms":5.5476,"p99_ms":8.0114}
+{"system":"hve","kind":"filtered","selectivity":10,"ef":256,"method":"hnsw_filtered","recall":0.9973,"qps":170.8,"p50_ms":5.8139,"p99_ms":7.6498}
+{"system":"hve","kind":"filtered","selectivity":10,"ef":0,"method":"brute_force","recall":1.0000,"qps":2802.9,"p50_ms":0.3520,"p99_ms":0.3882}
+{"system":"hve","kind":"filtered","selectivity":50,"ef":64,"method":"hnsw_filtered","recall":0.9979,"qps":3743.3,"p50_ms":0.2723,"p99_ms":0.3663}
+{"system":"hve","kind":"filtered","selectivity":50,"ef":128,"method":"hnsw_filtered","recall":0.9982,"qps":1953.0,"p50_ms":0.5142,"p99_ms":0.8258}
+{"system":"hve","kind":"filtered","selectivity":50,"ef":256,"method":"hnsw_filtered","recall":0.9982,"qps":1139.7,"p50_ms":0.8880,"p99_ms":1.2017}
+{"system":"hve","kind":"filtered","selectivity":50,"ef":0,"method":"brute_force","recall":1.0000,"qps":592.8,"p50_ms":1.6745,"p99_ms":1.8460}
+{"system": "faiss", "kind": "build", "n": 100000, "dim": 128, "threads": 4, "build_s": 7.08, "memory_mb": null}
+{"system": "faiss", "kind": "ann", "ef": 16, "recall": 0.877, "qps": 28440.24671456151, "p50_ms": 0.030157499963934242, "p99_ms": 0.04836289002923877}
+{"system": "faiss", "kind": "ann", "ef": 32, "recall": 0.9551, "qps": 17920.78917993752, "p50_ms": 0.051058000053672004, "p99_ms": 0.07265617006396496}
+{"system": "faiss", "kind": "ann", "ef": 64, "recall": 0.9905, "qps": 10621.490267939376, "p50_ms": 0.08975299999747222, "p99_ms": 0.11802651004813924}
+{"system": "faiss", "kind": "ann", "ef": 128, "recall": 0.9987, "qps": 6015.557012459694, "p50_ms": 0.1628955000114729, "p99_ms": 0.20665235000819848}
+{"system": "faiss", "kind": "ann", "ef": 256, "recall": 0.9996, "qps": 3184.012112339202, "p50_ms": 0.3069824999784032, "p99_ms": 0.44958490997942135}
+{"system": "faiss", "kind": "ann", "ef": 512, "recall": 1.0, "qps": 1712.8007903850394, "p50_ms": 0.5832804999954533, "p99_ms": 0.7422512400091817}
+{"system": "faiss", "kind": "filtered", "selectivity": 1, "ef": 64, "method": "hnsw_filtered", "recall": 0.9948, "qps": 799.5514299000262, "p50_ms": 1.252488999966772, "p99_ms": 1.5273199799707982}
+{"system": "faiss", "kind": "filtered", "selectivity": 1, "ef": 128, "method": "hnsw_filtered", "recall": 0.9948, "qps": 809.0325212506087, "p50_ms": 1.2385425000616124, "p99_ms": 1.5195020999772169}
+{"system": "faiss", "kind": "filtered", "selectivity": 1, "ef": 256, "method": "hnsw_filtered", "recall": 0.9948, "qps": 786.9802454092077, "p50_ms": 1.2685004999752891, "p99_ms": 1.5611767300038082}
+{"system": "faiss", "kind": "filtered", "selectivity": 10, "ef": 64, "method": "hnsw_filtered", "recall": 0.9997, "qps": 1285.7216266337748, "p50_ms": 0.7669820000160144, "p99_ms": 1.0146811599474859}
+{"system": "faiss", "kind": "filtered", "selectivity": 10, "ef": 128, "method": "hnsw_filtered", "recall": 0.9999, "qps": 795.0844318444546, "p50_ms": 1.260525000020607, "p99_ms": 1.6567405100352062}
+{"system": "faiss", "kind": "filtered", "selectivity": 10, "ef": 256, "method": "hnsw_filtered", "recall": 0.9999, "qps": 793.926557739607, "p50_ms": 1.250312499962547, "p99_ms": 1.5648054800669797}
+{"system": "faiss", "kind": "filtered", "selectivity": 50, "ef": 64, "method": "hnsw_filtered", "recall": 0.9978, "qps": 5137.507204134044, "p50_ms": 0.19160100004000924, "p99_ms": 0.24499619999460265}
+{"system": "faiss", "kind": "filtered", "selectivity": 50, "ef": 128, "method": "hnsw_filtered", "recall": 0.9998, "qps": 2840.156699511564, "p50_ms": 0.34813650000842244, "p99_ms": 0.46028709008510305}
+{"system": "faiss", "kind": "filtered", "selectivity": 50, "ef": 256, "method": "hnsw_filtered", "recall": 0.9999, "qps": 1494.9043539115642, "p50_ms": 0.6647580000276321, "p99_ms": 0.8795009500374816}

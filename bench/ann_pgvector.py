@@ -41,7 +41,7 @@ with conn.cursor().copy("COPY items (id, label, embedding) FROM STDIN WITH (FORM
     for i, (v, lab) in enumerate(zip(base, d["labels"])):
         copy.write_row((i, int(lab), v))
 
-conn.execute("SET maintenance_work_mem = '2GB'")
+conn.execute("SET maintenance_work_mem = '512MB'")
 conn.execute(f"SET max_parallel_maintenance_workers = {max(1, (os.cpu_count() or 2) - 1)}")
 t0 = time.perf_counter()
 conn.execute(f"CREATE INDEX ON items USING hnsw (embedding {ops}) WITH (m = {a.m}, ef_construction = {a.efc})")

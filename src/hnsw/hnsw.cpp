@@ -105,35 +105,44 @@ std::vector<Hnsw::Cand> Hnsw::search_layer(const float* q, const std::vector<Can
     std::priority_queue<Cand, std::vector<Cand>, decltype(closer_first)> candidates(closer_first);
     std::priority_queue<Cand, std::vector<Cand>, decltype(farther_first)> top(farther_first);
 
+    // Two heaps: `beam` holds the ef closest nodes seen, filtered or not, and decides when to
+    // stop; `top` holds the ef closest nodes that pass `accept` and is the result. Stopping on
+    // accepted nodes alone would walk most of the graph when a filter matches few points.
+    std::priority_queue<Cand, std::vector<Cand>, decltype(farther_first)> beam(farther_first);
+
     VisitedSet& visited = tls_visited;
     visited.reset(nodes_.size());  // every linked id is < nodes_.size() while grow_mu_ is held
 
     for (const Cand& e : entries) {
         if (!visited.visit(e.id)) continue;
         candidates.push(e);
+        beam.push(e);
         if (accept(e.id)) top.push(e);
     }
+    while (beam.size() > ef) beam.pop();
     while (top.size() > ef) top.pop();
-    float worst = top.empty() ? std::numeric_limits<float>::infinity() : top.top().d;
+    float bound = beam.empty() ? std::numeric_limits<float>::infinity() : beam.top().d;
 
     std::vector<Id>& links = tls_links;
     while (!candidates.empty()) {
         const Cand c = candidates.top();
-        if (c.d > worst && top.size() >= ef) break;  // nothing closer can be found
+        if (c.d > bound && beam.size() >= ef) break;  // nothing closer can be found
         candidates.pop();
 
         copy_links(c.id, layer, links);
         for (Id n : links) {
             if (!visited.visit(n)) continue;
             const float d = dist(q, vec(n));
-            if (top.size() < ef || d < worst) {
+            if (beam.size() < ef || d < bound) {
                 // Rejected nodes are still explored so the walk can pass through them.
                 candidates.push({d, n});
+                beam.push({d, n});
+                if (beam.size() > ef) beam.pop();
+                bound = beam.top().d;
                 if (accept(n)) {
                     top.push({d, n});
                     if (top.size() > ef) top.pop();
                 }
-                if (!top.empty()) worst = top.top().d;
             }
         }
     }

@@ -24,7 +24,9 @@ for path in sorted(glob.glob(os.path.join(out, "*.jsonl"))):
     for line in open(path):
         line = line.strip()
         if line.startswith("{"):
-            rows.setdefault(ds, []).append(json.loads(line))
+            r = json.loads(line)
+            if r not in rows.setdefault(ds, []):  # a rerun appends again; keep one copy
+                rows[ds].append(r)
 if os.path.exists(os.path.join(out, "env.json")):
     env = json.load(open(os.path.join(out, "env.json")))
 
