@@ -18,6 +18,9 @@ HttpServer::HttpServer(App& app, std::size_t threads) : impl_(std::make_unique<I
     svr.set_read_timeout(30, 0);
     svr.set_write_timeout(30, 0);
     svr.set_keep_alive_max_count(1000);
+    // Without this, small responses on keep-alive connections wait ~40 ms for a delayed ACK
+    // (Nagle). The first SciFact run showed exactly that: p50 42 ms for every request.
+    svr.set_tcp_nodelay(true);
 
     auto handler = [this](const httplib::Request& in, httplib::Response& out) {
         HttpRequest req;

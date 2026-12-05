@@ -25,7 +25,9 @@ struct CollectionConfig {
 };
 
 struct PlannerOptions {
-    std::size_t brute_force_max = 2000;      // filter matches <= this -> exact scan
+    // Tuned on SIFT/GloVe-100k (docs/BENCHMARKS.md): an exact scan over 10k matches is faster
+    // than filtered HNSW and has recall 1.0.
+    std::size_t brute_force_max = 10000;     // filter matches <= this -> exact scan
     double brute_force_selectivity = 0.01;   // or fewer than 1% match -> exact scan
     std::size_t max_ef = 1000;               // cap for the widened beam in filtered search
     std::size_t hybrid_candidates = 4;       // each side fetches k * this before fusing
