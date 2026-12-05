@@ -4,7 +4,9 @@ A vector search engine written from scratch in C++20. It has its own HNSW index,
 
 No Pinecone, no FAISS inside the engine. FAISS and pgvector are used only as baselines in the benchmarks.
 
-> Status: **Part 4 of 5 done.** Concurrent HNSW index with AVX2 distance kernels; write-ahead log with group commit, snapshots and crash recovery; BM25 keyword search; Mongo-style metadata filters on Roaring bitmaps; collections with a query planner and hybrid (RRF / weighted) search; an HTTP API with its own middleware chain (auth, rate limits, metrics, request ids). Tested on Linux and Windows, under AddressSanitizer and ThreadSanitizer.
+> Status: **all 5 parts done.** Live site: **https://hnsw-vector-engine.vercel.app**
+>
+> SIFT-100k, one search thread: recall@10 **0.988 at ~9.4k QPS** (FAISS HNSWFlat: 0.991 at ~9.8k; pgvector: 0.993 at ~1.1k). Hybrid BM25 + vector on BEIR SciFact: **nDCG@10 0.732** vs 0.644 vector-only. Full tables and charts: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Build and test
 
@@ -41,6 +43,10 @@ Vector databases are central to every RAG system, but most projects only call on
 | Metadata filtering | `where: {"lang": "en", "year": {"$gte": 2020}}` during the graph walk |
 | HTTP API (cpp-httplib + own middleware chain) | Collections, upsert, delete, search, stats |
 
+## Website
+
+`web/` is a Vite + three.js site with an animated 3D HNSW graph that runs a real search in the browser, the middleware pipeline, the benchmark charts and API examples. `npm --prefix web ci && npm --prefix web run dev` runs it locally. It's deployed on Vercel.
+
 ## Documents
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): components, data flow, every module and its main functions, middleware stack, storage format, concurrency
@@ -74,7 +80,7 @@ The work is split into 5 parts (details and "done when" checks in [docs/PLAN.md]
 2. **Durability**: `storage` (WAL, snapshots, recovery) ✅
 3. **Keyword search + filters**: `textindex`, `filter` ✅
 4. **Engine + HTTP API**: `engine`, `server` ✅
-5. **Benchmarks + polish**: FAISS and pgvector comparison
+5. **Benchmarks + polish**: FAISS and pgvector comparison, website ✅
 
 ## License
 

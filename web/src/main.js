@@ -158,7 +158,7 @@ async function loadBench() {
     const r = await fetch("/results.json", { cache: "no-cache" });
     data = r.ok ? await r.json() : null;
   } catch { data = null; }
-  const names = data ? Object.keys(data.datasets).filter((d) => d !== "scifact") : [];
+  const names = data ? Object.keys(data.datasets).filter((d) => d !== "scifact").sort((a, b) => (b === "sift") - (a === "sift")) : [];
   if (!names.length) {
     $("#bench-note").textContent = "Results appear here after the benchmark workflow runs (bench/run_all.sh).";
     $("#stats").innerHTML = stat("103", "unit tests") + stat("4", "CI jobs incl. ASan + TSan") + stat("0", "vector libraries used") + stat("C++20", "from scratch");

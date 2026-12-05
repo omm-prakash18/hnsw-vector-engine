@@ -274,7 +274,7 @@ plan(req, filter_bits):
     sel = matching / total
     no vector                       → KeywordOnly
     sel == 0                        → Empty
-    matching < 2000 or sel < 0.01   → BruteForce over matching ids
+    matching <= 10000 or sel < 0.01 → BruteForce over matching ids (tuned from benchmarks)
     else                            → HnswFiltered, ef = min(max(ef, k / sel), 1000)
     text present                    → also BM25, then fuse
 ```

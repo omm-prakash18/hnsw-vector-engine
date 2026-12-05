@@ -85,7 +85,7 @@ Done when
 
 ---
 
-## Part 5: Benchmarks + polish
+## Part 5: Benchmarks + polish ✅
 
 **Goal:** the proof: honest numbers against known systems.
 

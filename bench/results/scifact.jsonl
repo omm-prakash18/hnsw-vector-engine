@@ -1,0 +1,5 @@
+{"system": "hve", "kind": "hybrid_build", "docs": 5183, "upsert_s": 2.91}
+{"system": "hve", "kind": "hybrid", "mode": "vector", "ndcg10": 0.6444, "qps_http": 926.2, "p50_ms": 1.066, "p99_ms": 1.307}
+{"system": "hve", "kind": "hybrid", "mode": "bm25", "ndcg10": 0.6867, "qps_http": 1168.3, "p50_ms": 0.871, "p99_ms": 1.061}
+{"system": "hve", "kind": "hybrid", "mode": "hybrid_rrf", "ndcg10": 0.7164, "qps_http": 713.0, "p50_ms": 1.412, "p99_ms": 1.724}
+{"system": "hve", "kind": "hybrid", "mode": "hybrid_weighted", "ndcg10": 0.7315, "qps_http": 731.7, "p50_ms": 1.373, "p99_ms": 1.64}
