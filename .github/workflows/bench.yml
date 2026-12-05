@@ -1,0 +1,46 @@
+name: bench
+
+# Full comparison against FAISS and pgvector. Run by hand (Actions -> bench -> Run workflow)
+# or with: gh workflow run bench -f n=100000
+on:
+  workflow_dispatch:
+    inputs:
+      n:
+        description: base vectors per dataset
+        default: "100000"
+      queries:
+        description: queries per dataset
+        default: "1000"
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 20
+          --shm-size 1g
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: bench/requirements.txt
+      - name: Install
+        run: pip install -r bench/requirements.txt
+      - name: Run benchmarks
+        env:
+          N: ${{ inputs.n }}
+          QUERIES: ${{ inputs.queries }}
+          PGURL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: bash bench/run_all.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: bench/results/

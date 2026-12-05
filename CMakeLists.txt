@@ -172,4 +172,8 @@ if(HVE_BUILD_BENCH)
 
   add_executable(hve_bench bench/bench_main.cpp)
   target_link_libraries(hve_bench PRIVATE hve_hnsw benchmark::benchmark_main)
+
+  # ANN runner used by bench/run_all.sh (recall / QPS against FAISS and pgvector).
+  add_executable(hve_ann bench/ann_hve.cpp)
+  target_link_libraries(hve_ann PRIVATE hve_hnsw)
 endif()

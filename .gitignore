@@ -7,3 +7,4 @@ bench/results/*.csv
 /build
 /build-*
 
+/bench/data

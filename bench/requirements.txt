@@ -1,0 +1,8 @@
+numpy>=1.26
+h5py>=3.10
+faiss-cpu>=1.8
+psycopg[binary]>=3.2
+pgvector>=0.3
+matplotlib>=3.8
+requests>=2.31
+sentence-transformers>=3.0
