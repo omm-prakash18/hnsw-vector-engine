@@ -343,6 +343,31 @@ std::vector<Hit> Hnsw::brute_force(std::span<const float> query, std::size_t k,
     return all;
 }
 
+std::vector<Hit> Hnsw::brute_force_ids(std::span<const float> query, std::span<const Id> ids,
+                                       std::size_t k) const {
+    if (query.size() != dim_) throw std::invalid_argument("query has wrong dimension");
+    std::vector<float> qbuf(query.begin(), query.end());
+    if (metric_ == Metric::Cosine) normalize(qbuf.data(), dim_);
+
+    std::shared_lock grow(grow_mu_);
+    const std::size_t n = size();
+    std::vector<Hit> all;
+    all.reserve(ids.size());
+    for (Id i : ids) {
+        // Callers pass ids they got from the index, so the node is filled; the checks only
+        // guard against bad input.
+        if (i >= n || !nodes_[i] || nodes_[i]->deleted.load(std::memory_order_relaxed)) continue;
+        all.push_back({i, dist(qbuf.data(), vec(i))});
+    }
+    const std::size_t take = std::min(k, all.size());
+    std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(take), all.end(),
+                      [](const Hit& a, const Hit& b) {
+                          return a.distance != b.distance ? a.distance < b.distance : a.id < b.id;
+                      });
+    all.resize(take);
+    return all;
+}
+
 bool Hnsw::mark_deleted(Id id) {
     std::shared_lock grow(grow_mu_);
     if (id >= size() || !nodes_[id]) return false;

@@ -91,6 +91,42 @@ add_library(hve_filter
 target_include_directories(hve_filter PUBLIC include)
 target_link_libraries(hve_filter PUBLIC hve_vecore nlohmann_json::nlohmann_json roaring roaring-headers-cpp)
 
+# ---- engine ---------------------------------------------------------------
+add_library(hve_engine
+  src/engine/fusion.cpp
+  src/engine/collection.cpp
+  src/engine/collection_manager.cpp)
+target_include_directories(hve_engine PUBLIC include)
+target_link_libraries(hve_engine PUBLIC hve_storage hve_textindex hve_filter)
+
+# ---- server ---------------------------------------------------------------
+FetchContent_Declare(httplib
+  URL https://github.com/yhirose/cpp-httplib/archive/refs/tags/v0.18.3.tar.gz
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+# Plain HTTP only; put TLS and compression in a reverse proxy.
+set(HTTPLIB_USE_OPENSSL_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_USE_ZLIB_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_USE_BROTLI_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_USE_ZSTD_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(httplib)
+
+add_library(hve_server_lib
+  src/server/sha256.cpp
+  src/server/metrics.cpp
+  src/server/config.cpp
+  src/server/middleware.cpp
+  src/server/app.cpp
+  src/server/http_server.cpp)
+target_include_directories(hve_server_lib PUBLIC include)
+target_link_libraries(hve_server_lib PUBLIC hve_engine PRIVATE httplib::httplib)
+if(WIN32)
+  target_compile_definitions(hve_server_lib PRIVATE _WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+
+add_executable(hve_server src/server/main.cpp)
+target_link_libraries(hve_server PRIVATE hve_server_lib)
+
 # ---- tests ----------------------------------------------------------------
 if(HVE_BUILD_TESTS)
   FetchContent_Declare(googletest
@@ -109,8 +145,13 @@ if(HVE_BUILD_TESTS)
     tests/test_durable.cpp
     tests/test_tokenizer.cpp
     tests/test_bm25.cpp
-    tests/test_filter.cpp)
-  target_link_libraries(hve_tests PRIVATE hve_storage hve_textindex hve_filter GTest::gtest_main)
+    tests/test_filter.cpp
+    tests/test_engine.cpp
+    tests/test_server.cpp)
+  target_link_libraries(hve_tests PRIVATE hve_server_lib httplib::httplib GTest::gtest_main)
+  if(WIN32)
+    target_compile_definitions(hve_tests PRIVATE _WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
   include(GoogleTest)
   gtest_discover_tests(hve_tests DISCOVERY_TIMEOUT 60)
 endif()

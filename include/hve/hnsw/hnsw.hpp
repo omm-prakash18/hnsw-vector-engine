@@ -78,6 +78,11 @@ public:
     std::vector<Hit> brute_force(std::span<const float> query, std::size_t k,
                                  const Filter* filter = nullptr) const;
 
+    // Exact k nearest neighbours among the given ids only (deleted / unknown ids skipped).
+    // Used by the query planner when a filter leaves few candidates. Safe during inserts.
+    std::vector<Hit> brute_force_ids(std::span<const float> query, std::span<const Id> ids,
+                                     std::size_t k) const;
+
     // Tombstones an id. Returns false if it was already deleted or does not exist.
     bool mark_deleted(Id id);
     bool is_deleted(Id id) const;
