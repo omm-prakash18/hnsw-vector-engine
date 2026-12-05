@@ -32,7 +32,9 @@ a = ap.parse_args()
 os.makedirs(a.cache, exist_ok=True)
 zpath = os.path.join(a.cache, "scifact.zip")
 if not os.path.exists(zpath):
-    urllib.request.urlretrieve(URL, zpath)
+    req = urllib.request.Request(URL, headers={"User-Agent": "hve-bench/1.0"})
+    with urllib.request.urlopen(req, timeout=600) as r, open(zpath, "wb") as f:
+        f.write(r.read())
 z = zipfile.ZipFile(zpath)
 corpus = [json.loads(l) for l in z.open("scifact/corpus.jsonl")]
 queries = {q["_id"]: q["text"] for q in map(json.loads, z.open("scifact/queries.jsonl"))}

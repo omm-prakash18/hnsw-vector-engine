@@ -17,8 +17,8 @@ import h5py
 import numpy as np
 
 URLS = {
-    "sift": ("http://ann-benchmarks.com/sift-128-euclidean.hdf5", "l2"),
-    "glove": ("http://ann-benchmarks.com/glove-100-angular.hdf5", "cosine"),
+    "sift": ("https://ann-benchmarks.com/sift-128-euclidean.hdf5", "l2"),
+    "glove": ("https://ann-benchmarks.com/glove-100-angular.hdf5", "cosine"),
 }
 
 
@@ -68,7 +68,10 @@ def main():
     raw = os.path.join(a.cache, os.path.basename(url))
     if not os.path.exists(raw):
         print("downloading", url)
-        urllib.request.urlretrieve(url, raw + ".part")
+        req = urllib.request.Request(url, headers={"User-Agent": "hve-bench/1.0 (+https://github.com/omm-prakash18/hnsw-vector-engine)"})
+        with urllib.request.urlopen(req, timeout=600) as r, open(raw + ".part", "wb") as f:
+            while chunk := r.read(1 << 20):
+                f.write(chunk)
         os.replace(raw + ".part", raw)
 
     with h5py.File(raw, "r") as f:
